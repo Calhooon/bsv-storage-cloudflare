@@ -9,20 +9,20 @@
 //!
 //! 1. One payment in N simultaneous requests to `/upload` (N = 2, 4, 16):
 //!    exactly one service (200), every other the signed 409
-//!    `ERR_PAYMENT_REPLAYED`; the wallet asked once.
+//!    `ERR_PAYMENT_REPLAYED`, or the signed 503 `ERR_PAYMENT_UNCONFIRMED`
+//!    while the payment is not yet credited.
 //! 2. Two transactions under one prefix at once: one service, the other the
 //!    signed 400 `ERR_PAYMENT_INVALID`; one wallet call.
 //! 3. A prefix the old build used is refused by this one (its transaction
 //!    409, another 400), and a prefix this build used is refused by the old
 //!    one (no service, no wallet call).
-//! 4. A wallet error releases the claim: the same transaction is served on
-//!    its retry, once, and another transaction is refused. Released by the
-//!    old build: another transaction here is the signed 400, the released
-//!    transaction is served here once, then the signed 409. Released here,
-//!    then the old build: it serves the released transaction once and
-//!    refuses another; back here, the prefix is refused (409, another 400).
-//!    A wallet rejection keeps the claim: the door's 402 with a fresh
-//!    challenge, then the signed 409.
+//! 4. A wallet's answer that is not a credit keeps the claim: the signed 503
+//!    `ERR_PAYMENT_UNCONFIRMED` names the payment, another transaction is
+//!    refused, and the same payment is served once when the wallet accepts
+//!    it, then the 409. The old build in between refuses the prefix.
+//!    Released by the old build: another transaction here is the signed
+//!    400, the released transaction is served here once, then the signed
+//!    409.
 //! 5. `/renew`, paid: one renewal of an advert the stand-in holds (its
 //!    expiry moved by the minutes paid for); the same payment again is the
 //!    signed 409 and no second renewal; another transaction under the used
@@ -32,12 +32,10 @@
 //!    `CLAIMS` grants, and `upload-grants` the object and custom-time of
 //!    each upload this build served.
 //! 6. A build without the `CLAIMS` binding, and one with the binding and
-//!    no tables: a payment to `/upload` or `/renew` is the signed 503
-//!    `ERR_PAYMENT_UNAVAILABLE` (the gate's), nothing is served and the
-//!    wallet is not asked. On the build with no tables, a payment whose
-//!    prefix has a key-value record is the door's unsigned 503, except the
-//!    transaction a `released:<txid>` record names: its claim reaches the
-//!    gate, and the answer is the gate's signed 503.
+//!    no tables: `/upload` and `/renew` answer the signed 503
+//!    `ERR_PAYMENT_UNAVAILABLE` before any price, with a payment and
+//!    without one, whatever its prefix was used for; nothing is served and
+//!    the wallet is not asked.
 //! 7. A carried release frees only its own claim: a prefix the old build
 //!    released, paid here at once by the released transaction and by others
 //!    (12 rounds of each of six mixes), then the released transaction twice
@@ -46,9 +44,10 @@
 //! Every answer is read with its verdict: signed (a BRC-104 signature that
 //! verifies against the server's identity key for the session) or not. The
 //! 200, the 402 challenge, the 409, the 400 `ERR_PAYMENT_INVALID` and the
-//! gate's 503 are signed; the door's own answers (a malformed header, a
-//! wallet error's 400, a wallet rejection's 402, a fault outside the gate's
-//! 503) are not.
+//! 503s are signed; the door's own answer to a malformed header is not.
+//!
+//! `race paid`, `race advertise` and `race ask` are run.mjs's stages 13 and
+//! 14: they print what they were answered, and the stages judge it.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -78,6 +77,13 @@ struct Answer {
     code: String,
     served: bool,
     signed: bool,
+}
+
+/// What a request is answered that presents a payment another request is
+/// served for: the signed 409, or, while the payment is not yet credited, the
+/// signed 503 that names it.
+fn not_served_again(a: &Answer) -> bool {
+    *a == refused(409, "ERR_PAYMENT_REPLAYED") || *a == refused(503, "ERR_PAYMENT_UNCONFIRMED")
 }
 
 /// A signed 200 that served.
@@ -195,6 +201,334 @@ async fn pay(c: &AuthClient, header: &str) -> Answer {
     pay_on(c, "/upload", UPLOAD_BODY, header).await.0
 }
 
+/// The payment's txid from its key (`payment`): an Atomic BEEF's four-byte
+/// prefix, then the transaction's id in its byte order.
+fn txid_of(key: &str) -> String {
+    let id: Vec<&str> = (8..key.len()).step_by(2).map(|i| &key[i..i + 2]).collect();
+    id.into_iter().rev().collect()
+}
+
+/// A request to a paid route with no payment header: the answer's body.
+async fn challenge(c: &AuthClient, route: &str, body: &str) -> Value {
+    let r = c
+        .request(
+            "POST",
+            route,
+            "",
+            body.as_bytes().to_vec(),
+            vec![("content-type".into(), "application/json".into())],
+        )
+        .await
+        .expect("an answer");
+    assert!(r.status == 402 && r.signed, "the signed 402");
+    serde_json::from_slice(&r.body).unwrap()
+}
+
+/// An `/upload` for one day.
+const DAY_BODY: &str = r#"{"fileSize":1000000,"retentionPeriod":1440}"#;
+
+/// A request to a paid route with no payment, then with one (for the price
+/// and prefix it was told, or any): what each was answered.
+async fn unpaid_then_paid(c: &AuthClient, stand_in: &str, route: &str, body: &str) -> Value {
+    let server = PublicKey::from_hex(&c.server_identity_hex().await.unwrap()).unwrap();
+    let ask = |payment: Option<String>| async move {
+        let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+        headers.extend(payment.map(|p| ("x-bsv-payment".to_string(), p)));
+        c.request("POST", route, "", body.as_bytes().to_vec(), headers)
+            .await
+            .expect("an answer")
+    };
+    let told = |r: &auth::AuthResponse| {
+        json!({
+            "status": r.status, "signed": r.signed,
+            "body": serde_json::from_slice::<Value>(&r.body).unwrap_or(Value::Null),
+        })
+    };
+    let unpaid = ask(None).await;
+    let get = |n: &str| {
+        let found = unpaid.headers.iter().find(|(k, _)| k == n);
+        found.map(|(_, v)| v.clone())
+    };
+    let prefix = get("x-bsv-payment-derivation-prefix").unwrap_or_else(|| to_base64(&random32()));
+    let sats = get("x-bsv-payment-satoshis-required").and_then(|s| s.parse().ok());
+    let (h, k) = payment(
+        &PrivateKey::random(),
+        &server,
+        &prefix,
+        sats.unwrap_or(1000),
+    );
+    let paid = ask(Some(h)).await;
+    json!({
+        "unpaid": told(&unpaid), "paid": told(&paid),
+        "paymentTxid": txid_of(&k), "walletAsked": calls(stand_in, &k).await,
+    })
+}
+
+/// `race ask <storage> <route> <body> [payment, its payer's test key]`: a
+/// paid route asked with no payment, or with that one: its answer.
+async fn ask(url: &str, route: &str, body: &str, payment: &[String]) {
+    let payer = match payment.get(1) {
+        Some(key) => PrivateKey::from_hex(key).unwrap(),
+        None => PrivateKey::random(),
+    };
+    let c = client(url, &payer).await;
+    let (answer, told) = match payment.first() {
+        Some(header) => pay_on(&c, route, body, header).await,
+        None => (unpaid_on(&c, route, body).await, Value::Null),
+    };
+    println!(
+        "{}",
+        json!({ "status": answer.status, "code": answer.code, "signed": answer.signed, "body": told })
+    );
+}
+
+/// The administrator of run.mjs's Workers: a public test key.
+const ADMIN_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000004";
+
+/// `race advertise <storage> <stand-in> <word>`: one `/advertise` with the
+/// wallet's `processAction` answering `word`: its answer.
+async fn advertise(url: &str, stand_in: &str, word: &str) {
+    let c = client(url, &PrivateKey::from_hex(ADMIN_KEY).unwrap()).await;
+    let hash = sha256(&random32());
+    let mut payload = vec![0xce, 0x00];
+    payload.extend_from_slice(&hash);
+    let check = sha256d(&payload);
+    payload.extend_from_slice(&check[..4]);
+    let body = json!({
+        "uhrpUrl": format!("uhrp://{}", to_base58(&payload)),
+        "objectIdentifier": format!("advertised-{word}"),
+        "uploaderIdentityKey": PrivateKey::random().public_key().to_hex(),
+        "fileSize": 10, "expiryTime": 1_950_000_000u64,
+    });
+    knob(stand_in, "process", word).await;
+    let r = c
+        .request(
+            "POST",
+            "/advertise",
+            "",
+            body.to_string().into_bytes(),
+            vec![("content-type".into(), "application/json".into())],
+        )
+        .await
+        .expect("an answer");
+    knob(stand_in, "process", "").await;
+    let body: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+    println!("{}", json!({ "status": r.status, "body": body }));
+}
+
+async fn mode(stand_in: &str, name: &str) {
+    reqwest::get(format!("{stand_in}/mode?{name}=1"))
+        .await
+        .unwrap();
+}
+
+async fn wallet_took(stand_in: &str, key: &str) -> bool {
+    let v: Value = reqwest::get(format!("{stand_in}/calls?tx={key}"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    v["taken"] == true
+}
+
+/// The `/upload` payments made for run.mjs to present.
+const UNSENT_UPLOADS: usize = 51;
+
+/// Payments whose `internalizeAction` ends as each `word` of the stand-in's
+/// `/mode`: answered, presented again while it still does, another
+/// transaction under the prefix, then the same payment in four simultaneous
+/// requests once the wallet answers, and once more.
+async fn no_word(
+    url: &str,
+    c: &AuthClient,
+    payer: &PrivateKey,
+    server: &PublicKey,
+    stand_in: &str,
+) {
+    let told = |(a, body): (Answer, Value)| json!({ "status": a.status, "signed": a.signed, "code": a.code, "body": body });
+    for word in ["drop", "fault", "mute", "reject"] {
+        let (prefix, sats) = quote(c).await;
+        let (h, k) = payment(payer, server, &prefix, sats);
+        let (other, other_key) = payment(payer, server, &prefix, sats);
+        mode(stand_in, word).await;
+        let first = pay_on(c, "/upload", UPLOAD_BODY, &h).await;
+        let still = pay_on(c, "/upload", UPLOAD_BODY, &h).await;
+        mode(stand_in, "none").await;
+        let another = pay_on(c, "/upload", UPLOAD_BODY, &other).await;
+        let four = clients(url, payer, 4).await;
+        let again = futures_join(four.iter().map(|c| {
+            let (c, h) = (c.clone(), h.clone());
+            async move { pay_on(&c, "/upload", UPLOAD_BODY, &h).await }
+        }))
+        .await;
+        let last = pay_on(c, "/upload", UPLOAD_BODY, &h).await;
+        println!(
+            "no-word-{word} {}",
+            json!({
+                "paymentTxid": txid_of(&k), "first": told(first), "still": told(still),
+                "another": told(another), "again": again.into_iter().map(told).collect::<Vec<_>>(),
+                "last": told(last), "taken": wallet_took(stand_in, &k).await,
+                "otherAsked": calls(stand_in, &other_key).await,
+            })
+        );
+    }
+    // Left with no word: its record is what an operator lists.
+    let (prefix, sats) = quote(c).await;
+    let (h, k) = payment(payer, server, &prefix, sats);
+    mode(stand_in, "drop").await;
+    let first = pay_on(c, "/upload", UPLOAD_BODY, &h).await;
+    mode(stand_in, "none").await;
+    println!(
+        "no-word-left {}",
+        json!({ "paymentTxid": txid_of(&k), "satoshis": sats, "first": told(first) })
+    );
+    // Payments made and not yet presented: run.mjs presents them (`ask`).
+    for name in [
+        "again",
+        "held",
+        "lost-write",
+        "answered",
+        "cut",
+        "early",
+        "no-grant",
+    ] {
+        let (uhrp, tag, expiry) = seed_advert(stand_in, &payer.public_key(), 1_000_000).await;
+        let body = json!({ "uhrpUrl": uhrp, "additionalMinutes": 30 }).to_string();
+        let (prefix, sats) = quote_on(c, "/renew", &body).await;
+        let (h, k) = payment(payer, server, &prefix, sats);
+        println!(
+            "unsent-{name} {}",
+            json!({
+                "paymentTxid": txid_of(&k), "prefix": prefix, "header": h, "body": body,
+                "tag": tag, "expiry": expiry, "payer": payer.to_hex(),
+            })
+        );
+    }
+    let mut uploads = Vec::new();
+    for _ in 0..UNSENT_UPLOADS {
+        let (prefix, sats) = quote(c).await;
+        let (h, k) = payment(payer, server, &prefix, sats);
+        uploads.push(json!({
+            "paymentTxid": txid_of(&k), "header": h, "body": UPLOAD_BODY, "satoshis": sats,
+            "payer": payer.to_hex(),
+        }));
+    }
+    println!("unsent-uploads {}", json!(uploads));
+    // On /renew.
+    let (uhrp, tag, expiry) = seed_advert(stand_in, &payer.public_key(), 1_000_000).await;
+    let body = json!({ "uhrpUrl": uhrp, "additionalMinutes": 30 }).to_string();
+    let (prefix, sats) = quote_on(c, "/renew", &body).await;
+    let (h, k) = payment(payer, server, &prefix, sats);
+    mode(stand_in, "drop").await;
+    let first = pay_on(c, "/renew", &body, &h).await;
+    let between = advert(stand_in, &tag).await;
+    mode(stand_in, "none").await;
+    let again = pay_on(c, "/renew", &body, &h).await;
+    let last = pay_on(c, "/renew", &body, &h).await;
+    println!(
+        "no-word-renew {}",
+        json!({
+            "paymentTxid": txid_of(&k), "first": told(first), "again": told(again),
+            "last": told(last), "expiry": expiry, "between": between.0,
+            "after": advert(stand_in, &tag).await, "taken": wallet_took(stand_in, &k).await,
+            "prefix": prefix, "header": h, "body": body, "tag": tag,
+            "payer": payer.to_hex(),
+        })
+    );
+}
+
+/// `race paid <storage> <storage with no renewals table> <storage with no
+/// PUBLIC_URL_BASE> <stand-in>`: one paid `/upload`, for one day, and one paid
+/// `/renew` of an advert whose expiry is long past; both paid routes on the
+/// two Workers that lack something; the size at each side of the bound; and
+/// the payments whose call to the wallet has no word. Each is printed with
+/// what it was answered; run.mjs reads the rows behind them.
+async fn paid(url: &str, no_rows: &str, no_base: &str, stand_in: &str) {
+    UNDER_TEST.set(url.to_string()).unwrap();
+    let payer = PrivateKey::random();
+    for (name, build) in [("no-rows", no_rows), ("no-base", no_base)] {
+        let c = client(build, &payer).await;
+        let upload = unpaid_then_paid(&c, stand_in, "/upload", DAY_BODY).await;
+        println!("{name}-upload {upload}");
+        let (uhrp, tag, expiry) = seed_advert(stand_in, &payer.public_key(), 1_000_000).await;
+        let body = json!({ "uhrpUrl": uhrp, "additionalMinutes": 30 }).to_string();
+        let mut renew = unpaid_then_paid(&c, stand_in, "/renew", &body).await;
+        renew["renewed"] = json!(advert(stand_in, &tag).await.0 != expiry);
+        println!("{name}-renew {renew}");
+    }
+    {
+        let c = client(url, &payer).await;
+        let mut sizes = Vec::new();
+        for size in [
+            5_363_466_240u64,
+            5_363_466_241,
+            8_000_000_000,
+            11_000_000_000,
+        ] {
+            let body = json!({ "fileSize": size, "retentionPeriod": 1440 }).to_string();
+            let upload = unpaid_on(&c, "/upload", &body).await;
+            let quote = reqwest::Client::new()
+                .post(format!("{url}/quote"))
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let status = quote.status().as_u16();
+            let quote: Value = quote.json().await.unwrap();
+            sizes.push(json!({
+                "size": size, "upload": [upload.status, upload.code],
+                "quote": [status, quote["code"], quote["description"]],
+            }));
+        }
+        println!("sizes {}", Value::Array(sizes));
+    }
+    {
+        let (name, c) = ("paid-upload", client(url, &payer).await);
+        let server = PublicKey::from_hex(&c.server_identity_hex().await.unwrap()).unwrap();
+        let (prefix, sats) = quote_on(&c, "/upload", DAY_BODY).await;
+        let (h, k) = payment(&payer, &server, &prefix, sats);
+        let (answer, body) = pay_on(&c, "/upload", DAY_BODY, &h).await;
+        println!(
+            "{name} {}",
+            json!({
+                "status": answer.status, "signed": answer.signed, "body": body,
+                "paymentTxid": txid_of(&k), "walletAsked": calls(stand_in, &k).await,
+            })
+        );
+    }
+    let c = client(url, &payer).await;
+    let server = PublicKey::from_hex(&c.server_identity_hex().await.unwrap()).unwrap();
+    no_word(url, &c, &payer, &server, stand_in).await;
+    let (minutes, expiry) = (90u64, 1_600_000_000u64);
+    let size = 1_000_000u64;
+    let (uhrp, tag, _, _) =
+        seed_advert_at(stand_in, &payer.public_key(), size, Some(size), expiry).await;
+    let body = json!({ "uhrpUrl": uhrp, "additionalMinutes": minutes }).to_string();
+    let quoted = challenge(&c, "/renew", &body).await;
+    let (answer, renewed, _) = renew_paid(&c, &payer, &server, &uhrp, minutes).await;
+    println!(
+        "paid-renew-expired {}",
+        json!({
+            "status": answer.status, "quoted": quoted, "body": renewed,
+            "minutes": minutes, "expiry": expiry, "advertExpiry": advert(stand_in, &tag).await.0,
+        })
+    );
+    // An advert still in its term: the 402 names the expiry it is served at.
+    let (uhrp, _, expiry) = seed_advert(stand_in, &payer.public_key(), size).await;
+    let body = json!({ "uhrpUrl": uhrp, "additionalMinutes": minutes }).to_string();
+    let quoted = challenge(&c, "/renew", &body).await;
+    let (answer, renewed, _) = renew_paid(&c, &payer, &server, &uhrp, minutes).await;
+    println!(
+        "paid-renew-live {}",
+        json!({
+            "status": answer.status, "quoted": quoted, "body": renewed,
+            "minutes": minutes, "expiry": expiry,
+        })
+    );
+}
+
 /// A paid request: the answer and, when served, its body.
 async fn pay_on(c: &AuthClient, route: &str, body: &str, header: &str) -> (Answer, Value) {
     let r = c
@@ -260,13 +594,24 @@ async fn seed_advert_with(
     content_length: u64,
     object_size: Option<u64>,
 ) -> (String, String, u64, String) {
+    let expiry = 1_900_000_000u64 + u64::from(random32()[0]) * 1000;
+    seed_advert_at(stand_in, uploader, content_length, object_size, expiry).await
+}
+
+/// [`seed_advert_with`], its expiry given.
+async fn seed_advert_at(
+    stand_in: &str,
+    uploader: &PublicKey,
+    content_length: u64,
+    object_size: Option<u64>,
+    expiry: u64,
+) -> (String, String, u64, String) {
     let hash = sha256(&random32());
     let mut payload = vec![0xce, 0x00];
     payload.extend_from_slice(&hash);
     let check = sha256d(&payload);
     payload.extend_from_slice(&check[..4]);
     let url = format!("uhrp://{}", to_base58(&payload));
-    let expiry = 1_900_000_000u64 + u64::from(random32()[0]) * 1000;
     let object = format!("cdn-object-{}", hex::encode(&random32()[..8]));
     let field_int = |n: u64| {
         let mut w = Writer::new();
@@ -493,6 +838,15 @@ async fn wallet_rejects(stand_in: &str, on: bool) {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args[1] == "paid" {
+        return paid(&args[2], &args[3], &args[4], &args[5]).await;
+    }
+    if args[1] == "ask" {
+        return ask(&args[2], &args[3], &args[4], &args[5..]).await;
+    }
+    if args[1] == "advertise" {
+        return advertise(&args[2], &args[3], &args[4]).await;
+    }
     let (url, old_url, stand_in) = (&args[1], &args[2], &args[3]);
     let (no_binding, no_table) = (&args[4], &args[5]);
     UNDER_TEST.set(url.clone()).unwrap();
@@ -517,16 +871,14 @@ async fn main() {
         }))
         .await;
         let served = answers.iter().filter(|a| **a == served()).count();
-        let replayed = answers
-            .iter()
-            .filter(|a| **a == refused(409, "ERR_PAYMENT_REPLAYED"))
-            .count();
+        let replayed = answers.iter().filter(|a| not_served_again(a)).count();
         let wallet = calls(stand_in, &key).await;
         println!(
-            "N={n} simultaneous requests, one payment: {served} served, {replayed} signed 409 ERR_PAYMENT_REPLAYED, {} other; wallet asked {wallet}",
+            "N={n} simultaneous requests, one payment: {served} served, {replayed} signed 409 ERR_PAYMENT_REPLAYED or 503 ERR_PAYMENT_UNCONFIRMED, {} other; wallet asked {wallet}",
             n - served - replayed
         );
-        assert_eq!((served, replayed, wallet), (1, n - 1, 1), "{answers:?}");
+        assert_eq!((served, replayed), (1, n - 1), "{answers:?}");
+        assert!((1..=n as u64).contains(&wallet), "{wallet}");
     }
 
     // 2. Two transactions under one prefix at once.
@@ -584,15 +936,16 @@ async fn main() {
         println!("a prefix this build served: the old build refuses its transaction ({again:?}) and another ({other:?}); no wallet call");
     }
 
-    // 4. A wallet error releases the claim to the same transaction.
-    let wallet_error = unsigned(400, "ERR_PAYMENT_FAILED");
+    // 4. An answer of the wallet that is not a credit keeps the claim.
+    let no_word = refused(503, "ERR_PAYMENT_UNCONFIRMED");
+    let old_wallet_error = unsigned(400, "ERR_PAYMENT_FAILED");
     {
         let (prefix, sats) = quote(&first).await;
         let (h, k) = payment(&payer, &server, &prefix, sats);
         wallet_fails(stand_in, true).await;
         let failed = pay(&first, &h).await;
         wallet_fails(stand_in, false).await;
-        assert_eq!(failed, wallet_error);
+        assert_eq!(failed, no_word);
         assert_eq!(calls(stand_in, &k).await, 1);
         let (h2, k2) = payment(&payer, &server, &prefix, sats);
         assert_eq!(pay(&first, &h2).await, refused(400, "ERR_PAYMENT_INVALID"));
@@ -603,7 +956,7 @@ async fn main() {
             (2, 0)
         );
         println!(
-            "a wallet error (the door's unsigned 400 ERR_PAYMENT_FAILED): another transaction the signed 400; the same transaction served on its retry, then the signed 409; wallet asked twice for it, never for the other"
+            "a wallet error (the signed 503 ERR_PAYMENT_UNCONFIRMED): another transaction the signed 400; the same transaction served on its retry, then the signed 409; wallet asked twice for it, never for the other"
         );
     }
     // A wallet error on the old build, then this build.
@@ -613,7 +966,7 @@ async fn main() {
         wallet_fails(stand_in, true).await;
         let failed = pay(&old, &h).await;
         wallet_fails(stand_in, false).await;
-        assert_eq!(failed, wallet_error);
+        assert_eq!(failed, old_wallet_error);
         let (h2, k2) = payment(&payer, &server, &prefix, sats);
         assert_eq!(pay(&first, &h2).await, refused(400, "ERR_PAYMENT_INVALID"));
         assert_eq!(pay(&first, &h).await, served());
@@ -634,13 +987,13 @@ async fn main() {
         wallet_fails(stand_in, true).await;
         let failed = pay(&first, &h).await;
         wallet_fails(stand_in, false).await;
-        assert_eq!(failed, wallet_error);
+        assert_eq!(failed, no_word);
         let (h2, k2) = payment(&payer, &server, &prefix, sats);
-        assert_eq!(pay(&old, &h).await, served());
-        let old_again = pay(&old, &h).await;
+        let old_same = pay(&old, &h).await;
         let old_other = pay(&old, &h2).await;
-        assert_eq!(old_again, unsigned(400, "ERR_INVALID_DERIVATION_PREFIX"));
+        assert_eq!(old_same, unsigned(400, "ERR_INVALID_DERIVATION_PREFIX"));
         assert_eq!(old_other, unsigned(400, "ERR_INVALID_DERIVATION_PREFIX"));
+        assert_eq!(pay(&first, &h).await, served());
         assert_eq!(pay(&first, &h).await, refused(409, "ERR_PAYMENT_REPLAYED"));
         assert_eq!(pay(&first, &h2).await, refused(400, "ERR_PAYMENT_INVALID"));
         assert_eq!(
@@ -648,25 +1001,27 @@ async fn main() {
             (2, 0)
         );
         println!(
-            "a wallet error on this build, then the old build: it serves the released transaction once, then refuses it and another; back on this build the prefix is refused (signed 409, another the signed 400); wallet asked twice for it, never for the other"
+            "a wallet error on this build, then the old build: it refuses the prefix, to its transaction and another; back on this build its transaction is served once, then the signed 409, another the signed 400; wallet asked twice for it, never for the other"
         );
     }
-    // A wallet rejection keeps the claim; a malformed header is the door's.
+    // No acceptance is no word: the claim is kept, and the same payment is
+    // served once; a malformed header is the door's.
     {
         let (prefix, sats) = quote(&first).await;
         let (h, k) = payment(&payer, &server, &prefix, sats);
         wallet_rejects(stand_in, true).await;
         let rejected = pay(&first, &h).await;
         wallet_rejects(stand_in, false).await;
-        assert_eq!(rejected, unsigned(402, "ERR_PAYMENT_FAILED"));
+        assert_eq!(rejected, refused(503, "ERR_PAYMENT_UNCONFIRMED"));
+        assert_eq!(pay(&first, &h).await, served());
         assert_eq!(pay(&first, &h).await, refused(409, "ERR_PAYMENT_REPLAYED"));
-        assert_eq!(calls(stand_in, &k).await, 1);
+        assert_eq!(calls(stand_in, &k).await, 2);
         assert_eq!(
             pay(&first, "not json").await,
             unsigned(400, "ERR_MALFORMED_PAYMENT")
         );
         println!(
-            "a wallet rejection: the door's unsigned 402 ERR_PAYMENT_FAILED with a fresh challenge, then the signed 409; wallet asked once; a malformed payment header: the door's unsigned 400 ERR_MALFORMED_PAYMENT"
+            "a wallet's answer that accepts nothing: the signed 503 ERR_PAYMENT_UNCONFIRMED; the same payment then served once, then the signed 409; wallet asked twice; a malformed payment header: the door's unsigned 400 ERR_MALFORMED_PAYMENT"
         );
     }
     // 5. /renew, paid.
@@ -690,6 +1045,7 @@ async fn main() {
         let (renewed, answer) = pay_on(&first, "/renew", &body, &h).await;
         assert_eq!(renewed, served(), "{answer}");
         assert_eq!(answer["overlayAdmitted"], true, "{answer}");
+        assert_eq!(answer["overlayAdmission"], "admitted", "{answer}");
         // The stored object is untouched: the same etag and upload time.
         assert_eq!(object(stand_in, &key).await, stored);
         let new_expiry = expiry + minutes * 60;
@@ -702,9 +1058,10 @@ async fn main() {
         assert_eq!(answer["amount"].as_u64(), Some(sats), "{answer}");
         assert_eq!(advert(stand_in, &tag).await, (new_expiry, 1, 1));
         assert_eq!(submits(stand_in).await, before + 1);
-        // The same payment again: the signed 409, no second renewal.
-        let (again, _) = pay_on(&first, "/renew", &body, &h).await;
+        // The same payment again: the signed 409 naming it, no second renewal.
+        let (again, named) = pay_on(&first, "/renew", &body, &h).await;
         assert_eq!(again, refused(409, "ERR_PAYMENT_REPLAYED"));
+        assert_eq!(named["paymentTxid"], txid_of(&k), "{named}");
         assert_eq!(advert(stand_in, &tag).await, (new_expiry, 1, 1));
         // Another transaction under the used prefix: the signed 400.
         let (h2, k2) = payment(&payer, &server, &prefix, sats);
@@ -744,17 +1101,15 @@ async fn main() {
         }))
         .await;
         let served = answers.iter().filter(|a| **a == served()).count();
-        let replayed = answers
-            .iter()
-            .filter(|a| **a == refused(409, "ERR_PAYMENT_REPLAYED"))
-            .count();
+        let replayed = answers.iter().filter(|a| not_served_again(a)).count();
         let wallet = calls(stand_in, &key).await;
         let (now, creates, processes) = advert(stand_in, &tag).await;
         println!(
-            "/renew N={n} simultaneous requests, one payment: {served} served, {replayed} signed 409 ERR_PAYMENT_REPLAYED, {} other; renewals {processes} (createAction {creates}), expiry {expiry} -> {now}; wallet asked {wallet}",
+            "/renew N={n} simultaneous requests, one payment: {served} served, {replayed} signed 409 ERR_PAYMENT_REPLAYED or 503 ERR_PAYMENT_UNCONFIRMED, {} other; renewals {processes} (createAction {creates}), expiry {expiry} -> {now}; wallet asked {wallet}",
             n - served - replayed
         );
-        assert_eq!((served, replayed, wallet), (1, n - 1, 1), "{answers:?}");
+        assert_eq!((served, replayed), (1, n - 1), "{answers:?}");
+        assert!((1..=n as u64).contains(&wallet), "{wallet}");
         assert_eq!((now, creates, processes), (expiry + minutes * 60, 1, 1));
         granted.push(json!({
             "uhrpUrl": uhrp, "minutes": minutes, "expiry": now,
@@ -770,77 +1125,39 @@ async fn main() {
         ("CLAIMS bound, no tables", no_table),
     ] {
         let c = client(build, &payer).await;
-        let server_b = PublicKey::from_hex(&c.server_identity_hex().await.unwrap()).unwrap();
-        let (prefix, sats) = quote(&c).await;
-        let (h, k) = payment(&payer, &server_b, &prefix, sats);
-        let upload = pay(&c, &h).await;
-        let again = pay(&c, &h).await;
+        c.server_identity_hex().await.unwrap();
+        let unavailable = refused(503, "ERR_PAYMENT_UNAVAILABLE");
         let (uhrp, tag, expiry) = seed_advert(stand_in, &payer.public_key(), 1_000_000).await;
         let body = json!({ "uhrpUrl": uhrp, "additionalMinutes": 30 }).to_string();
-        let (rp, rs) = quote_on(&c, "/renew", &body).await;
-        let (rh, rk) = payment(&payer, &server_b, &rp, rs);
-        let (renew, _) = pay_on(&c, "/renew", &body, &rh).await;
-        let unavailable = refused(503, "ERR_PAYMENT_UNAVAILABLE");
-        assert_eq!(
-            (&upload, &again, &renew),
-            (&unavailable, &unavailable, &unavailable)
-        );
-        assert_eq!(
-            (calls(stand_in, &k).await, calls(stand_in, &rk).await),
-            (0, 0)
-        );
-        assert_eq!(advert(stand_in, &tag).await, (expiry, 0, 0));
-        println!(
-            "{name}: /upload paid twice: signed 503 ERR_PAYMENT_UNAVAILABLE both times; /renew paid: signed 503 ERR_PAYMENT_UNAVAILABLE, no renewal (createAction 0); wallet asked 0; nothing served"
-        );
-    }
-    // A prefix with a key-value record (served by this build), sent to the
-    // build with no tables: the store meets the fault before the gate.
-    {
-        let (prefix, sats) = quote(&first).await;
-        let (h, k) = payment(&payer, &server, &prefix, sats);
-        assert_eq!(pay(&first, &h).await, served());
-        let c = client(no_table, &payer).await;
-        c.server_identity_hex().await.unwrap();
-        let (h2, k2) = payment(&payer, &server, &prefix, sats);
-        let unavailable = unsigned(503, "ERR_PAYMENT_UNAVAILABLE");
-        assert_eq!(pay(&c, &h).await, unavailable);
-        assert_eq!(pay(&c, &h2).await, unavailable);
-        assert_eq!(
-            (calls(stand_in, &k).await, calls(stand_in, &k2).await),
-            (1, 0)
-        );
-        println!(
-            "CLAIMS bound, no tables, a prefix with a key-value record: the door's unsigned 503 ERR_PAYMENT_UNAVAILABLE for its transaction and another; wallet asked 0"
-        );
-    }
-    // A prefix the old build released (a wallet error there), sent to the
-    // build with no tables: its own transaction reaches the gate (the gate's
-    // signed 503); another transaction meets the fault before the gate (the
-    // door's unsigned 503).
-    {
-        let (prefix, sats) = quote(&old).await;
-        let (h, k) = payment(&payer, &server, &prefix, sats);
+        assert_eq!(unpaid_on(&c, "/upload", UPLOAD_BODY).await, unavailable);
+        assert_eq!(unpaid_on(&c, "/renew", &body).await, unavailable);
+        // Prefixes the server issued: a new one, one this build served, and
+        // one the old build released.
+        let (new, sats) = quote(&first).await;
+        let (nh, nk) = payment(&payer, &server, &new, sats);
+        let (used, sats) = quote(&first).await;
+        let (uh, uk) = payment(&payer, &server, &used, sats);
+        assert_eq!(pay(&first, &uh).await, served());
+        let (freed, sats) = quote(&old).await;
+        let (fh, fk) = payment(&payer, &server, &freed, sats);
         wallet_fails(stand_in, true).await;
-        assert_eq!(pay(&old, &h).await, unsigned(400, "ERR_PAYMENT_FAILED"));
+        assert_eq!(pay(&old, &fh).await, old_wallet_error);
         wallet_fails(stand_in, false).await;
-        let c = client(no_table, &payer).await;
-        c.server_identity_hex().await.unwrap();
-        let (h2, k2) = payment(&payer, &server, &prefix, sats);
-        assert_eq!(pay(&c, &h).await, refused(503, "ERR_PAYMENT_UNAVAILABLE"));
-        assert_eq!(pay(&c, &h2).await, unsigned(503, "ERR_PAYMENT_UNAVAILABLE"));
-        assert_eq!(
-            (calls(stand_in, &k).await, calls(stand_in, &k2).await),
-            (1, 0)
-        );
+        for (h, k, asked) in [(&nh, &nk, 0), (&uh, &uk, 1), (&fh, &fk, 1)] {
+            assert_eq!(pay(&c, h).await, unavailable);
+            assert_eq!(pay_on(&c, "/renew", &body, h).await.0, unavailable);
+            assert_eq!(calls(stand_in, k).await, asked);
+        }
+        assert_eq!(advert(stand_in, &tag).await, (expiry, 0, 0));
+        // The payment not read there is served where it was quoted.
+        assert_eq!(pay(&first, &nh).await, served());
         println!(
-            "CLAIMS bound, no tables, a prefix with a released:<txid> record: its transaction the gate's signed 503 ERR_PAYMENT_UNAVAILABLE, another the door's unsigned 503; wallet asked 0 here"
+            "{name}: /upload and /renew, unpaid and paid (a new prefix, a used one, a released one): the signed 503 ERR_PAYMENT_UNAVAILABLE before any price; no renewal (createAction 0); wallet asked 0 there; the new payment then served on the build that quoted it"
         );
     }
 
     // 7. A carried release frees only its own claim.
     {
-        let wallet_error = unsigned(400, "ERR_PAYMENT_FAILED");
         let rounds: usize = std::env::var("CARRIED_ROUNDS")
             .ok()
             .and_then(|r| r.parse().ok())
@@ -863,7 +1180,7 @@ async fn main() {
                 wallet_fails(stand_in, true).await;
                 let failed = pay(&old, &h).await;
                 wallet_fails(stand_in, false).await;
-                assert_eq!(failed, wallet_error);
+                assert_eq!(failed, old_wallet_error);
                 let others: Vec<(String, String)> = (0..nb)
                     .map(|_| payment(&payer, &server, &prefix, sats))
                     .collect();
@@ -926,9 +1243,10 @@ async fn main() {
 }
 
 /// 5b. `/renew`'s outcomes: a stored object missing or of another size (a
-/// free 404, nothing claimed); a renewal served with the overlay refusing or
-/// faulting (the 200, `overlayAdmitted` false; a refusal never submitted
-/// again, a fault re-submitted by the queue, four deliveries in all); a
+/// free 404, nothing claimed); a renewal served with the overlay refusing
+/// (the 200, `overlayAdmitted` false, `overlayAdmission` refused; never
+/// submitted again) or faulting (the 200, `overlayAdmission` pending and no
+/// `overlayAdmitted`; re-submitted by the queue, four deliveries in all); a
 /// renewal not made at `createAction` after the one more try, at the
 /// signature (the action released) and at `processAction` (refused by name
 /// with no record, or `failed`); served when `processAction` refuses a
@@ -991,12 +1309,13 @@ async fn renew_outcomes(
         knob(stand_in, "overlay", "").await;
         assert_eq!(answer, served(), "{body}");
         assert_eq!(body["overlayAdmitted"], false, "{body}");
+        assert_eq!(body["overlayAdmission"], "refused", "{body}");
         assert_eq!(advert(stand_in, &tag).await, (expiry + minutes * 60, 1, 1));
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         assert_eq!(submits(stand_in).await, before + 1);
         granted.push(grant(&uhrp, expiry + minutes * 60, sats, "refused"));
         println!(
-            "/renew with the overlay refusing: the signed 200, overlayAdmitted false; one submit and no other"
+            "/renew with the overlay refusing: the signed 200, overlayAdmitted false, overlayAdmission refused; one submit and no other"
         );
     }
 
@@ -1007,7 +1326,8 @@ async fn renew_outcomes(
         let before = submits(stand_in).await;
         let (answer, body, sats) = renew_paid(first, payer, server, &uhrp, minutes).await;
         assert_eq!(answer, served(), "{body}");
-        assert_eq!(body["overlayAdmitted"], false, "{body}");
+        assert!(body.get("overlayAdmitted").is_none(), "{body}");
+        assert_eq!(body["overlayAdmission"], "pending", "{body}");
         assert_eq!(advert(stand_in, &tag).await, (expiry + minutes * 60, 1, 1));
         let mut waited = 0;
         while submits(stand_in).await < before + 5 && waited < 240 {
@@ -1018,9 +1338,9 @@ async fn renew_outcomes(
         knob(stand_in, "overlay", "").await;
         let submitted = submits(stand_in).await - before;
         assert_eq!(submitted, 5, "the route's submit and four deliveries");
-        granted.push(grant(&uhrp, expiry + minutes * 60, sats, "not_admitted"));
+        granted.push(grant(&uhrp, expiry + minutes * 60, sats, "pending"));
         println!(
-            "/renew with the overlay faulting: the signed 200, overlayAdmitted false; the route's submit, then the queue's re-submit delivered {} times ({waited}s), then none",
+            "/renew with the overlay faulting: the signed 200, overlayAdmission pending, no overlayAdmitted; the route's submit, then the queue's re-submit delivered {} times ({waited}s), then none",
             submitted - 1
         );
     }

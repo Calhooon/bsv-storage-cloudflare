@@ -90,10 +90,10 @@
     },
     "minimum_satoshis": 1000,
     "minimum_retention_minutes": 15.0,
-    "maximum_file_size_bytes": 11000000000,
-    "maximum_file_size_human": "11 GB (11000000000 bytes, SI); enforced by /upload",
+    "maximum_file_size_bytes": 5363466240,
+    "maximum_file_size_human": "5.36346624 GB (5363466240 bytes, SI); enforced by /quote and /upload",
     "maximum_retention_minutes": 69000000,
-    "maximum_retention_human": "~131 years; enforced by /quote",
+    "maximum_retention_human": "~131 years; enforced by /quote, /upload and /renew",
     "formula": "max(minimum_satoshis, floor((fileSize / 1e9) * (retentionPeriod / 43200) * PRICE_PER_GB_MO * (1 / (bsv_usd / 1e8))))",
     "formula_notes": {
       "fileSize": "bytes (1 GB = 1,000,000,000, SI)",
@@ -120,7 +120,7 @@
         "satoshis": 4055555
       }
     },
-    "note": "Live from WhatsOnChain; fallback 15 USD/BSV on a failed fetch or invalid rate. bsv_usd and all examples use one call to the quote's rate fetch. Use /quote for current pricing; this unsigned manifest may be cached for 300 seconds. No additional margin multiplier is applied to PRICE_PER_GB_MO. USD examples are before the satoshi minimum. MIN_HOSTING_MINUTES supplies the configured lower bound (missing, unparseable or NaN values become zero). /quote requires positive integer file sizes and integer, nonzero retention and caps retention; /upload caps file size but does not enforce that retention maximum or integer retention. /quote does not enforce the upload size cap."
+    "note": "Live from WhatsOnChain; fallback 15 USD/BSV on a failed fetch or invalid rate. bsv_usd and all examples use one call to the quote's rate fetch. Use /quote for current pricing; this unsigned manifest may be cached for 300 seconds. No additional margin multiplier is applied to PRICE_PER_GB_MO. USD examples are before the satoshi minimum. MIN_HOSTING_MINUTES supplies the configured lower bound (missing, unparseable or NaN values become zero). /quote requires positive integer file sizes and integer, nonzero retention and caps both; /upload caps both and takes a retention that is not a whole number; /renew takes 1 to maximum_retention_minutes and counts whole minutes."
   },
   "publicUrlFormat": {
     "pattern": "https://files.invalid/cdn/{base58id}",

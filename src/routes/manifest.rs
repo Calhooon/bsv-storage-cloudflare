@@ -1,6 +1,7 @@
 //! Public, unsigned service discovery. Pricing shares the quote implementation.
 
 use super::{quote, upload::MAX_UPLOAD_BYTES};
+use crate::ready;
 use bsv_rs::primitives::PrivateKey;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -129,18 +130,18 @@ struct PublicUrlFormat {
 }
 
 pub async fn handle(env: &Env) -> Result<Response> {
-    let name = env.var("SERVICE_NAME").ok().map(|v| v.to_string());
-    let minimum = env
-        .var("MIN_HOSTING_MINUTES")
-        .ok()
-        .map(|v| v.to_string())
-        .unwrap_or_default();
+    let needed = |name: &'static str, value: Option<String>| {
+        value.ok_or_else(|| Error::from(format!("{name} not set")))
+    };
     let config = Config::from_values(
-        name.as_deref(),
-        &env.secret("SERVER_PRIVATE_KEY")?.to_string(),
-        &env.var("PUBLIC_URL_BASE")?.to_string(),
-        &env.var("PRICE_PER_GB_MO")?.to_string(),
-        &minimum,
+        ready::var(env, "SERVICE_NAME").as_deref(),
+        &needed(
+            "SERVER_PRIVATE_KEY",
+            ready::secret(env, "SERVER_PRIVATE_KEY"),
+        )?,
+        &needed("PUBLIC_URL_BASE", ready::var(env, "PUBLIC_URL_BASE"))?,
+        &needed("PRICE_PER_GB_MO", ready::var(env, "PRICE_PER_GB_MO"))?,
+        &ready::var(env, "MIN_HOSTING_MINUTES").unwrap_or_default(),
     )
     .map_err(Error::from)?;
     // One quote-rate fetch per request. The pure builder accepts a supplied rate
@@ -236,9 +237,9 @@ fn body(config: &Config, exchange_rate: f64) -> Manifest {
             minimum_satoshis: quote::MIN_SATOSHI_PRICE,
             minimum_retention_minutes: config.minimum_retention_minutes,
             maximum_file_size_bytes: MAX_UPLOAD_BYTES as u64,
-            maximum_file_size_human: format!("{} GB ({} bytes, SI); enforced by /upload", MAX_UPLOAD_BYTES / 1_000_000_000.0, MAX_UPLOAD_BYTES as u64),
+            maximum_file_size_human: format!("{} GB ({} bytes, SI); enforced by /quote and /upload", MAX_UPLOAD_BYTES / 1_000_000_000.0, MAX_UPLOAD_BYTES as u64),
             maximum_retention_minutes: quote::MAX_RETENTION_MINUTES as u64,
-            maximum_retention_human: format!("~{} years; enforced by /quote", (quote::MAX_RETENTION_MINUTES / MINUTES_PER_YEAR) as u64),
+            maximum_retention_human: format!("~{} years; enforced by /quote, /upload and /renew", (quote::MAX_RETENTION_MINUTES / MINUTES_PER_YEAR) as u64),
             formula: "max(minimum_satoshis, floor((fileSize / 1e9) * (retentionPeriod / 43200) * PRICE_PER_GB_MO * (1 / (bsv_usd / 1e8))))",
             formula_notes: BTreeMap::from([
                 ("fileSize", "bytes (1 GB = 1,000,000,000, SI)".to_string()),
@@ -248,7 +249,7 @@ fn body(config: &Config, exchange_rate: f64) -> Manifest {
                 ("minimum", format!("{} satoshis", quote::MIN_SATOSHI_PRICE)),
             ]),
             examples,
-            note: format!("{rate_note}. bsv_usd and all examples use one call to the quote's rate fetch. Use /quote for current pricing; this unsigned manifest may be cached for 300 seconds. No additional margin multiplier is applied to PRICE_PER_GB_MO. USD examples are before the satoshi minimum. MIN_HOSTING_MINUTES supplies the configured lower bound (missing, unparseable or NaN values become zero). /quote requires positive integer file sizes and integer, nonzero retention and caps retention; /upload caps file size but does not enforce that retention maximum or integer retention. /quote does not enforce the upload size cap."),
+            note: format!("{rate_note}. bsv_usd and all examples use one call to the quote's rate fetch. Use /quote for current pricing; this unsigned manifest may be cached for 300 seconds. No additional margin multiplier is applied to PRICE_PER_GB_MO. USD examples are before the satoshi minimum. MIN_HOSTING_MINUTES supplies the configured lower bound (missing, unparseable or NaN values become zero). /quote requires positive integer file sizes and integer, nonzero retention and caps both; /upload caps both and takes a retention that is not a whole number; /renew takes 1 to maximum_retention_minutes and counts whole minutes."),
         },
         public_url_format: PublicUrlFormat {
             pattern: format!("{}/cdn/{{base58id}}", config.public_url_base),

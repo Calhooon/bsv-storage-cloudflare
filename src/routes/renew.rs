@@ -11,14 +11,18 @@
 //!    pick the one with the largest `expiry_time_*`; decode field 4 (the
 //!    content length) from its PushDrop; then HEAD the stored object
 //!    `cdn/<object identifier>` through the `UHRP_FILES` binding (no byte of
-//!    it is read). No object, or an object whose size differs from field 4,
-//!    is a free 404 `ERR_FILE_NOT_FOUND`: nothing is claimed and the wallet
+//!    it is read), and read the upload's row. No object, an object whose size
+//!    differs from field 4, or one that is not the upload the row names
+//!    ([`crate::renewal::Identity::renews`]; an object with no such row is
+//!    compared by its size) is a free 404 `ERR_FILE_NOT_FOUND`: nothing is claimed and the wallet
 //!    is not asked to take a payment. The price is `/quote`'s formula over
-//!    field 4 and `additionalMinutes`.
+//!    field 4 and `additionalMinutes`, and the 402 names the advert's expiry
+//!    and the new one (`prevExpiryTime`, `newExpiryTime`).
 //! 1. The payment door (`lib.rs`): the 402, the claim, `internalizeAction`,
 //!    the grant row `paid`.
 //! 2. The renewing step ([`renew_from`]): the new PushDrop advert (fields
-//!    0-2 and 4 as before, field 3 the new expiry, re-signed), then
+//!    0-2 and 4 as before, field 3 the new expiry, counted from the later of
+//!    the old expiry and now ([`renewed_expiry`]), re-signed), then
 //!    `createAction` spending the old advert, the signature (PushDrop for the
 //!    old advert, P2PKH for change), and the Atomic BEEF of the new
 //!    transaction. Then the renewal's row is written (`renewals`: the
@@ -45,14 +49,20 @@
 //!      action is released in the wallet, and with it the old advert.
 //! 3. Taken (a broadcaster took the renewing transaction): served. The
 //!    answer is the signed 200 `{status, prevExpiryTime, newExpiryTime,
-//!    amount, overlayAdmitted}` and the grant is `granted`, whatever
-//!    follows. The renewed advert is then submitted to the overlay, within
-//!    `overlay::ADMISSION_DEADLINE_MS`; `overlayAdmitted` says whether its
-//!    admission names the advert's output. The overlay's answer that its
-//!    script interpreter refused the transaction's spend is a refusal,
-//!    recorded with its reason and never submitted again; any other answer,
-//!    every other 4xx included, is a fault and puts one re-submit on the Worker's queue
-//!    (`renewal::QUEUE_DELIVERIES` deliveries at most), then the hourly pass.
+//!    amount, overlayAdmitted, overlayAdmission}` and the grant is
+//!    `granted`, whatever follows. The renewed advert is submitted to the
+//!    overlay first, and the request gives the submit and its one lookup
+//!    `overlay::ROUTE_ADMISSION_DEADLINE_MS` together. `overlayAdmission`
+//!    is `admitted` (the admission names the advert's output, or after an
+//!    empty admission the overlay's lookup holds it as the renewing
+//!    transaction's), `refused` (the overlay answered that its script
+//!    interpreter refused the transaction's spend: recorded with its reason
+//!    and never submitted again) or `pending` (every other answer, every
+//!    other 4xx included, and none inside the deadline: one re-submit goes
+//!    on the Worker's queue, `renewal::QUEUE_DELIVERIES` deliveries at most,
+//!    then the hourly pass). `overlayAdmitted` is true when admitted, false
+//!    when refused, and absent while pending. The fan-out to mainnet peers
+//!    of an advert admitted here is put on the queue.
 //! 4. Not made: `500 ERR_RENEWAL_NOT_MADE`. No word: `502
 //!    ERR_RENEWAL_UNCONFIRMED`. The grant stays `paid`; `lib.rs` settles the
 //!    renewal's row under the payment's prefix (`renewals`), with the
@@ -96,9 +106,10 @@ use crate::error::{
     ERR_FILE_NOT_FOUND, ERR_INTERNAL_RENEW, ERR_INVALID_TIME, ERR_MISSING_FIELDS,
     ERR_MISSING_IDENTITY_KEY, ERR_OLD_ADVERTISEMENT_NOT_FOUND,
 };
-use crate::overlay::{admit_uhrp_advert, overlay_url_from_env, ADMISSION_DEADLINE_MS};
+use crate::overlay::{admit_uhrp_advert, overlay_url_from_env, ROUTE_ADMISSION_DEADLINE_MS};
 use crate::pass::Ledger;
-use crate::renewal::{self, Admission, Outcome, ProcessWord};
+use crate::renewal::{self, Admission, Outcome};
+use crate::routes::quote::MAX_RETENTION_MINUTES;
 use crate::storage::head::{head_object, UHRP_BINDING};
 use crate::types::{ErrorBody, RenewRequest, RenewResponse};
 use crate::uhrp::pushdrop::{build_uhrp_advert_lock, UhrpAdvertFields};
@@ -189,15 +200,36 @@ pub enum PreparedRenew {
     NotFound,
     /// The advert's stored object is not there — 404 `ERR_FILE_NOT_FOUND`.
     FileMissing,
-    /// The stored object's size differs from the advert's content length —
-    /// 404 `ERR_FILE_NOT_FOUND`.
+    /// The stored object is not the one advertised: its size differs from the
+    /// advert's content length, or it is not the upload its row names — 404
+    /// `ERR_FILE_NOT_FOUND`.
     FileMismatch,
-    /// Wallet lookup, PushDrop decode or the object store's HEAD failed —
-    /// 500.
+    /// Wallet lookup, PushDrop decode, the object store's HEAD or the read of
+    /// the upload's row failed — 500.
     LookupFailed,
 }
 
+/// Whether [`prepare`] reads this body: one it does not is a free 400.
+#[must_use]
+pub fn readable(body: &[u8]) -> bool {
+    parse_renew_body(body).is_ok()
+}
+
 impl PreparedRenew {
+    /// What the request asks for, for the record of a payment the wallet has
+    /// not answered.
+    #[must_use]
+    pub fn asked(&self) -> crate::claims::Asked {
+        match self {
+            Self::Ready(ctx) => crate::claims::Asked {
+                uhrp_url: Some(ctx.uhrp_url.clone()),
+                file_size: ctx.content_length as f64,
+                minutes: ctx.additional_minutes as f64,
+            },
+            _ => crate::claims::Asked::default(),
+        }
+    }
+
     /// What a renewal of this advert grants, but its new expiry (the
     /// handler's answer carries it).
     #[must_use]
@@ -210,6 +242,19 @@ impl PreparedRenew {
                 minutes: Some(ctx.additional_minutes as f64),
                 expiry_time: None,
             }),
+            _ => None,
+        }
+    }
+
+    /// The advert's expiry, and the expiry a renewal paid now is served at
+    /// ([`renewed_expiry`]): the 402 names both.
+    #[must_use]
+    pub fn expiries(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Ready(ctx) => Some((
+                ctx.prev_expiry,
+                renewed_expiry(ctx.prev_expiry, now_secs(), ctx.additional_minutes),
+            )),
             _ => None,
         }
     }
@@ -252,7 +297,19 @@ pub async fn prepare(body: &[u8], env: &Env) -> PreparedRenew {
     // The stored object: a HEAD, no body.
     let key = format!("cdn/{}", ctx.object_identifier);
     match head_object(env, UHRP_BINDING, &key).await {
-        Ok(Some(head)) if head.size == ctx.content_length => PreparedRenew::Ready(ctx),
+        Ok(Some(head)) if head.size == ctx.content_length => {
+            match crate::pass::upload_identity(env, &ctx.object_identifier).await {
+                Ok(Some(seen)) if !seen.renews(&head.identity(), &ctx.uhrp_url) => {
+                    worker::console_log!("renew/prepare: {key} is not the upload advertised");
+                    PreparedRenew::FileMismatch
+                }
+                Ok(_) => PreparedRenew::Ready(ctx),
+                Err(e) => {
+                    worker::console_log!("renew/prepare: the row of {key} was not read: {e}");
+                    PreparedRenew::LookupFailed
+                }
+            }
+        }
         Ok(Some(head)) => {
             worker::console_log!(
                 "renew/prepare: {key} holds {} bytes, the advert {}",
@@ -468,11 +525,15 @@ pub async fn handle(
     let (ctx, attempt) = renew_with_one_more_try(&wallet, env, ctx, ledger).await;
     match attempt {
         Attempt::Taken(made) => {
+            // A few seconds for the overlay; the queue and the pass carry a
+            // pending admission on, and the queue does the fan-out.
             let admission = admit_uhrp_advert(
                 env,
                 &overlay_url_from_env(env),
                 &made.beef,
-                ADMISSION_DEADLINE_MS,
+                &made.txid,
+                ROUTE_ADMISSION_DEADLINE_MS,
+                false,
             )
             .await;
             if admission != Admission::Admitted {
@@ -481,13 +542,7 @@ pub async fn handle(
                     made.txid
                 );
             }
-            let response = RenewResponse {
-                status: "success",
-                prev_expiry_time: ctx.prev_expiry,
-                new_expiry_time: made.new_expiry,
-                amount: price,
-                overlay_admitted: admission == Admission::Admitted,
-            };
+            let response = renew_response(ctx.prev_expiry, made.new_expiry, price, &admission);
             Renewed {
                 body: json!(response),
                 status: 200,
@@ -603,6 +658,18 @@ fn same_file(first: &RenewContext, next: &RenewContext) -> bool {
         && next.prev_expiry >= first.prev_expiry
 }
 
+/// The expiry a renewal of `minutes` gives an advert that expires at
+/// `prev_expiry`, at `now` (unix seconds): counted from the later of the two,
+/// so every minute paid for lies ahead.
+#[must_use]
+pub fn renewed_expiry(prev_expiry: u64, now: u64, minutes: u64) -> u64 {
+    prev_expiry.max(now) + minutes * 60
+}
+
+fn now_secs() -> u64 {
+    (js_sys::Date::now() / 1000.0) as u64
+}
+
 /// The new advert's `createAction` request, the key that signs the old
 /// advert's input, and the new expiry.
 struct Built {
@@ -614,13 +681,13 @@ struct Built {
 /// Build the renewed advert for `ctx`: the five PushDrop fields with the
 /// new expiry, signed, and the `createAction` that spends the old advert.
 fn build_advert(env: &Env, admin_key: &PrivateKey, ctx: &RenewContext) -> Option<Built> {
-    let new_expiry = ctx.prev_expiry + ctx.additional_minutes * 60;
+    let new_expiry = renewed_expiry(ctx.prev_expiry, now_secs(), ctx.additional_minutes);
     let hash = uhrp_url_to_hash(&ctx.uhrp_url)?;
 
     // The renewed advert rebuilds its download URL from the CURRENT
     // PUBLIC_URL_BASE — renewals move adverts minted under an old base onto
     // the current one.
-    let public_url_base = env.var("PUBLIC_URL_BASE").ok()?.to_string();
+    let public_url_base = crate::ready::var(env, "PUBLIC_URL_BASE")?;
     let public_url = format!(
         "{}/cdn/{}",
         public_url_base.trim_end_matches('/'),
@@ -791,26 +858,11 @@ async fn renew_from(
         new_expiry: built.new_expiry,
         beef,
     };
-    if let Err(failure) = &answer {
-        worker::console_error!("renew: processAction: {failure:?}");
-    }
-    // After any answer that is not a take, one read of the wallet's record.
-    let word = renewal::read_process_answer(&answer, &made.txid);
-    let record = if word == ProcessWord::Taken {
-        Ok(None)
-    } else {
-        match wallet.find_proven_tx_reqs(&made.txid).await {
-            Ok(rows) => Ok(renewal::read_record(&rows, &made.txid)),
-            Err(failure) => {
-                worker::console_error!("renew: findProvenTxReqs failed: {failure:?}");
-                Err(())
-            }
-        }
-    };
-    if renewal::release_after(word, &record) {
+    let (outcome, release_it) = renewal::outcome_of(wallet, &answer, &made.txid).await;
+    if release_it {
         release(wallet, &template.reference).await;
     }
-    match renewal::decide(word, &record) {
+    match outcome {
         Outcome::Taken => Attempt::Taken(made),
         Outcome::NotMade => Attempt::NotMade {
             txid: Some(made.txid),
@@ -842,6 +894,25 @@ fn error(code: &'static str, description: impl Into<String>, status: u16) -> (Va
     (json!(ErrorBody::new(code, description.into())), status)
 }
 
+/// The signed 200 of a served renewal: the overlay's admission of the
+/// renewed advert in three words (`overlayAdmission`), and `overlayAdmitted`
+/// (true when admitted, false when refused, absent while pending).
+fn renew_response(
+    prev_expiry: u64,
+    new_expiry: u64,
+    amount: u64,
+    admission: &Admission,
+) -> RenewResponse {
+    RenewResponse {
+        status: "success",
+        prev_expiry_time: prev_expiry,
+        new_expiry_time: new_expiry,
+        amount,
+        overlay_admitted: renewal::overlay_admitted(admission),
+        overlay_admission: renewal::admission_word(admission),
+    }
+}
+
 /// Parse + validate the `/renew` body. Error tuples match the TS error
 /// codes/order verbatim (`ERR_MISSING_FIELDS` before `ERR_INVALID_TIME`).
 fn parse_renew_body(body: &[u8]) -> Result<ParsedRenew, (Value, u16)> {
@@ -862,7 +933,9 @@ fn parse_renew_body(body: &[u8]) -> Result<ParsedRenew, (Value, u16)> {
     let Some(additional_minutes_f) = req.additional_minutes else {
         return Err(missing());
     };
-    if !additional_minutes_f.is_finite() || additional_minutes_f <= 0.0 {
+    // At least one whole minute, and at most the longest term `/quote`
+    // prices.
+    if !(1.0..=MAX_RETENTION_MINUTES).contains(&additional_minutes_f) {
         return Err(error(
             ERR_INVALID_TIME,
             "Additional Minutes must be a positive integer",
@@ -875,15 +948,12 @@ fn parse_renew_body(body: &[u8]) -> Result<ParsedRenew, (Value, u16)> {
     // string. Tags, lookups, and the renewed advert all speak canonical —
     // observed live 2026-07-02: a legacy-encoded request 404'd because the
     // raw request string was hex-tagged instead of the canonical form.
-    let canonical = match crate::routes::advertise::uhrp_url_to_hash(&uhrp_url) {
-        Some(hash) => format!("uhrp://{}", crate::uhrp::hash::url_from_hash(&hash)),
-        None => {
-            return Err(error(
-                ERR_MISSING_FIELDS,
-                "uhrpUrl is not a valid UHRP reference.",
-                400,
-            ))
-        }
+    let Some(canonical) = crate::routes::advertise::canonical_uhrp_url(&uhrp_url) else {
+        return Err(error(
+            ERR_MISSING_FIELDS,
+            "uhrpUrl is not a valid UHRP reference.",
+            400,
+        ));
     };
     Ok(ParsedRenew {
         uhrp_url: canonical,
@@ -893,14 +963,15 @@ fn parse_renew_body(body: &[u8]) -> Result<ParsedRenew, (Value, u16)> {
     })
 }
 
-/// Recover an output's locking script from a listOutputs BEEF: find the
-/// advert's transaction by txid and read the script at `vout`.
+/// Recover an output's locking script from a listOutputs BEEF: the
+/// advert's transaction alone, by txid (`Transaction::from_beef_subject`,
+/// nothing linked), and its script at `vout`. A BEEF longer than
+/// `overlay::ADVERT_BEEF_MAX_BYTES` is not parsed.
 fn locking_script_from_beef(beef: &[u8], txid: &str, vout: u32) -> Option<String> {
-    if beef.is_empty() {
+    if beef.is_empty() || beef.len() > crate::overlay::ADVERT_BEEF_MAX_BYTES {
         return None;
     }
-    let parsed = bsv_rs::transaction::Beef::from_binary(beef).ok()?;
-    let tx = parsed.find_transaction_for_signing(txid)?;
+    let tx = bsv_rs::transaction::Transaction::from_beef_subject(beef, Some(txid)).ok()?;
     let out = tx.outputs.get(vout as usize)?;
     Some(hex::encode(out.locking_script.to_binary()))
 }
@@ -1113,6 +1184,32 @@ mod tests {
 
     // ── Price derivation from PushDrop field 4 ──────────────────────────────
 
+    /// Minutes that extend nothing (under one whole minute), or by more than
+    /// the longest term `/quote` prices, are a free 400.
+    #[test]
+    fn minutes_that_extend_nothing_or_too_far_are_a_free_400() {
+        let hash = crate::uhrp::hash::url_from_hash(&[7u8; 32]);
+        let body = |minutes: f64| {
+            serde_json::to_vec(&json!({
+                "uhrpUrl": format!("uhrp://{hash}"),
+                "additionalMinutes": minutes,
+            }))
+            .unwrap()
+        };
+        let most = MAX_RETENTION_MINUTES;
+        for good in [1.0, 1.5, 15.0, most] {
+            assert!(parse_renew_body(&body(good)).is_ok(), "{good}");
+        }
+        for bad in [0.5, 0.999, most + 1.0, 1e18, 1e300] {
+            let (answer, status) = parse_renew_body(&body(bad)).unwrap_err();
+            assert_eq!(
+                (status, &answer["code"]),
+                (400, &json!(ERR_INVALID_TIME)),
+                "{bad}"
+            );
+        }
+    }
+
     #[test]
     fn derives_content_length_from_pushdrop_field4() {
         // Round-trip through the real PushDrop builder: whatever field 4
@@ -1308,7 +1405,7 @@ mod tests {
         // txid releases it: the wallet processed nothing.
         let after = &step[process..];
         let released = after.find("release(wallet, &template.reference)").unwrap();
-        assert!(after[..released].contains("if renewal::release_after(word, &record) {"));
+        assert!(after[..released].contains("if release_it {"));
         assert_eq!(step.matches("release(").count(), 4);
     }
 
@@ -1328,11 +1425,32 @@ mod tests {
             .unwrap()];
         assert!(failed.contains("release(wallet, &template.reference)"));
         assert_eq!(step.matches("process_action_answered(").count(), 1);
-        // The record is read after every answer that is not a take.
+        // Its answer is read by the one rule.
         let read = &step[process..];
-        assert!(read.contains("let record = if word == ProcessWord::Taken {"));
-        assert_eq!(read.matches("find_proven_tx_reqs(").count(), 1);
-        assert!(read.contains("match renewal::decide(word, &record) {"));
+        assert!(read.contains("renewal::outcome_of(wallet, &answer, &made.txid).await;"));
+        assert!(read.contains("match outcome {"));
+    }
+
+    /// Every minute paid for lies ahead: counted from the old expiry while it
+    /// is ahead, and from now once it is past. The 402 and the renewed advert
+    /// take it from the one function.
+    #[test]
+    fn a_renewal_counts_from_the_later_of_the_old_expiry_and_now() {
+        let now = 1_900_000_000;
+        assert_eq!(renewed_expiry(now + 500, now, 90), now + 500 + 5_400);
+        assert_eq!(renewed_expiry(now, now, 90), now + 5_400);
+        assert_eq!(renewed_expiry(now - 1, now, 90), now + 5_400);
+        assert_eq!(renewed_expiry(1_600_000_000, now, 1), now + 60);
+        assert_eq!(PreparedRenew::NotFound.expiries(), None);
+        let src = include_str!("renew.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert_eq!(
+            code.matches("renewed_expiry(ctx.prev_expiry, now_secs(), ctx.additional_minutes)")
+                .count(),
+            2
+        );
+        let lib = include_str!("../lib.rs");
+        assert!(lib.contains("PaidRoute::Renew(prepared) => prepared.expiries(),"));
     }
 
     fn ctx(object: &str, prev_expiry: u64, content_length: u64) -> RenewContext {
@@ -1372,6 +1490,90 @@ mod tests {
         let tries = &tries[..tries.find("\n}\n").unwrap()];
         assert!(tries.contains("PreparedRenew::Ready(next) if same_file(&ctx, &next) =>"));
         assert!(tries.contains("_ => (ctx, first),"));
+    }
+
+    // ── The old advert's script, from its transaction alone ─────────────
+
+    fn raw_tx(inputs: &[(&str, u32)], outputs: &[Vec<u8>]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.write_u32_le(1);
+        w.write_var_int(inputs.len() as u64);
+        for (txid, vout) in inputs {
+            let mut id = hex::decode(txid).unwrap();
+            id.reverse();
+            w.write_bytes(&id);
+            w.write_u32_le(*vout);
+            w.write_var_int(0);
+            w.write_u32_le(0xffff_ffff);
+        }
+        w.write_var_int(outputs.len() as u64);
+        for script in outputs {
+            w.write_u64_le(1);
+            w.write_var_int(script.len() as u64);
+            w.write_bytes(script);
+        }
+        w.write_u32_le(0);
+        w.into_bytes()
+    }
+
+    /// A bundle of the old advert (`script` as its output 0) and its
+    /// unproven parent, which pads the bundle to `len` bytes when given;
+    /// with the advert's txid.
+    fn advert_bundle(script: &[u8], len: Option<usize>) -> (Vec<u8>, String) {
+        let build = |pad: usize| {
+            let mut outputs = vec![vec![0u8; 60_000]; if len.is_some() { 10 } else { 0 }];
+            outputs.push(vec![0u8; pad]);
+            let parent = raw_tx(&[(&"77".repeat(32), 0)], &outputs);
+            let mut beef = bsv_rs::transaction::Beef::new();
+            let parent_id = beef.merge_raw_tx(parent, None).txid();
+            let advert = raw_tx(&[(parent_id.as_str(), 0)], &[script.to_vec()]);
+            let advert_id = beef.merge_raw_tx(advert, None).txid();
+            (beef.to_binary(), advert_id)
+        };
+        match len {
+            None => build(1),
+            Some(len) => {
+                let base = build(1_000).0.len();
+                let (beef, id) = build(1_000 + len - base);
+                assert_eq!(beef.len(), len);
+                (beef, id)
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_adverts_script_is_read_from_its_transaction_alone() {
+        let script = hex::decode(advert_script_with_content_length(4_096)).unwrap();
+        let (beef, txid) = advert_bundle(&script, None);
+        assert_eq!(
+            locking_script_from_beef(&beef, &txid, 0),
+            Some(hex::encode(&script))
+        );
+        // Another txid, an output that is not there, no bundle: none.
+        assert_eq!(locking_script_from_beef(&beef, &"00".repeat(32), 0), None);
+        assert_eq!(locking_script_from_beef(&beef, &txid, 1), None);
+        assert_eq!(locking_script_from_beef(&[], &txid, 0), None);
+        assert_eq!(locking_script_from_beef(&[1, 2, 3], &txid, 0), None);
+        let src = include_str!("renew.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let read = &code[code.find("fn locking_script_from_beef(").unwrap()..];
+        let read = &read[..read.find("\n}\n").unwrap()];
+        assert!(read.contains("Transaction::from_beef_subject(beef, Some(txid))"));
+    }
+
+    #[test]
+    fn a_bundle_over_the_figure_is_not_parsed() {
+        use crate::overlay::ADVERT_BEEF_MAX_BYTES;
+        let script = hex::decode(advert_script_with_content_length(4_096)).unwrap();
+        let (at, txid) = advert_bundle(&script, Some(ADVERT_BEEF_MAX_BYTES));
+        assert_eq!(
+            locking_script_from_beef(&at, &txid, 0),
+            Some(hex::encode(&script))
+        );
+        // One byte over: the bundle reads when parsed, and is not parsed.
+        let (over, txid) = advert_bundle(&script, Some(ADVERT_BEEF_MAX_BYTES + 1));
+        assert!(bsv_rs::transaction::Transaction::from_beef_subject(&over, Some(&txid)).is_ok());
+        assert_eq!(locking_script_from_beef(&over, &txid, 0), None);
     }
 
     // ── Body parsing ────────────────────────────────────────────────────────
@@ -1518,19 +1720,62 @@ mod tests {
     #[test]
     fn renew_response_has_expected_field_order() {
         // PROTOCOL.md §5 response: {status, prevExpiryTime, newExpiryTime,
-        // amount}, and this Worker's `overlayAdmitted`.
-        let body = RenewResponse {
-            status: "success",
-            prev_expiry_time: 1_000,
-            new_expiry_time: 2_000,
-            amount: 42,
-            overlay_admitted: true,
-        };
+        // amount}, and this Worker's `overlayAdmitted` and `overlayAdmission`.
+        let body = renew_response(1_000, 2_000, 42, &Admission::Admitted);
         let got = serde_json::to_string(&body).unwrap();
         assert_eq!(
             got,
-            r#"{"status":"success","prevExpiryTime":1000,"newExpiryTime":2000,"amount":42,"overlayAdmitted":true}"#
+            r#"{"status":"success","prevExpiryTime":1000,"newExpiryTime":2000,"amount":42,"overlayAdmitted":true,"overlayAdmission":"admitted"}"#
         );
+    }
+
+    #[test]
+    fn the_paid_request_gives_the_overlay_a_few_seconds_and_leaves_the_fan_out_to_the_queue() {
+        let src = include_str!("renew.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let handle = &code[code.find("pub async fn handle(").unwrap()..];
+        let handle = &handle[..handle.find("\n}\n").unwrap()];
+        assert_eq!(handle.matches("admit_uhrp_advert(").count(), 1);
+        let admit = &handle[handle.find("admit_uhrp_advert(").unwrap()..];
+        let admit = &admit[..admit.find(".await").unwrap()];
+        assert!(admit.contains("&made.txid"), "{admit}");
+        assert!(admit.contains("ROUTE_ADMISSION_DEADLINE_MS"), "{admit}");
+        assert!(
+            admit.contains("false") && !admit.contains("true"),
+            "{admit}"
+        );
+    }
+
+    #[test]
+    fn the_paid_answer_tells_the_admission_in_three_words() {
+        let head = r#"{"status":"success","prevExpiryTime":1000,"newExpiryTime":2000,"amount":42,"#;
+        for (admission, tail) in [
+            (
+                Admission::Admitted,
+                r#""overlayAdmitted":true,"overlayAdmission":"admitted"}"#,
+            ),
+            (
+                Admission::Refused("HTTP 400: script verification failed".into()),
+                r#""overlayAdmitted":false,"overlayAdmission":"refused"}"#,
+            ),
+            // Pending: `overlayAdmitted` is absent.
+            (
+                Admission::Fault("no answer within the deadline".into()),
+                r#""overlayAdmission":"pending"}"#,
+            ),
+            (
+                Admission::Fault("an empty admission: {}".into()),
+                r#""overlayAdmission":"pending"}"#,
+            ),
+        ] {
+            let got = serde_json::to_string(&renew_response(1_000, 2_000, 42, &admission)).unwrap();
+            assert_eq!(got, format!("{head}{tail}"), "{admission:?}");
+        }
+        // The route builds its answer from the admission it read.
+        let src = include_str!("renew.rs");
+        let handle = &src[src.find("pub async fn handle(").unwrap()..];
+        let handle = &handle[..handle.find("\n}\n").unwrap()];
+        assert!(handle.contains("renew_response("));
     }
 
     #[test]

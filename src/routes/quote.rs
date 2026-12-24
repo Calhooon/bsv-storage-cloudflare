@@ -8,6 +8,8 @@ use crate::error::{
     ERR_INTERNAL, ERR_INVALID_RETENTION_PERIOD, ERR_INVALID_SIZE, ERR_NO_RETENTION_PERIOD,
     ERR_NO_SIZE, ERR_QUOTE_TOO_LARGE,
 };
+use crate::ready;
+use crate::routes::upload::{too_large, MAX_UPLOAD_BYTES};
 use crate::types::{ErrorBody, QuoteRequest, QuoteResponse};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -116,18 +118,13 @@ pub async fn handle(body: &[u8], env: &Env) -> (Value, u16) {
         retention_period: None,
     });
 
-    let min_hosting_minutes_raw = env
-        .var("MIN_HOSTING_MINUTES")
-        .ok()
-        .map(|v| v.to_string())
-        .unwrap_or_default();
+    let min_hosting_minutes_raw = ready::var(env, "MIN_HOSTING_MINUTES").unwrap_or_default();
 
     match validate(&req, &min_hosting_minutes_raw) {
         Err((code, description, status)) => (json!(ErrorBody::new(code, description)), status),
         Ok((file_size, retention_period)) => {
-            let price_per_gb_mo = match env.var("PRICE_PER_GB_MO") {
-                Ok(v) => v.to_string(),
-                Err(_) => return internal_error(),
+            let Some(price_per_gb_mo) = ready::var(env, "PRICE_PER_GB_MO") else {
+                return internal_error();
             };
             let price_per_gb_mo: f64 = match price_per_gb_mo.parse::<f64>() {
                 Ok(v) if !v.is_nan() => v,
@@ -216,6 +213,11 @@ fn validate(
         ));
     }
 
+    // The largest file `/upload` takes.
+    if file_size > MAX_UPLOAD_BYTES {
+        return Err((ERR_INVALID_SIZE, too_large(), 400));
+    }
+
     if retention_period > MAX_RETENTION_MINUTES {
         return Err((
             ERR_INVALID_RETENTION_PERIOD,
@@ -236,14 +238,11 @@ fn validate(
 /// pass; the route handler then produces the 400 with the correct error
 /// code).
 pub async fn compute_price_from_env(file_size: f64, retention_period: f64, env: &Env) -> u64 {
-    let price_per_gb_mo: f64 = match env
-        .var("PRICE_PER_GB_MO")
-        .ok()
-        .and_then(|v| v.to_string().parse::<f64>().ok())
-    {
-        Some(v) if v.is_finite() => v,
-        _ => return 0,
-    };
+    let price_per_gb_mo: f64 =
+        match ready::var(env, "PRICE_PER_GB_MO").and_then(|v| v.parse::<f64>().ok()) {
+            Some(v) if v.is_finite() => v,
+            _ => return 0,
+        };
     let exchange_rate = fetch_exchange_rate().await;
     compute_sat_price(file_size, retention_period, price_per_gb_mo, exchange_rate)
 }
@@ -471,13 +470,25 @@ mod tests {
         assert_eq!(rp, 1440.0);
     }
 
+    /// The quote's bound is the upload's.
+    #[test]
+    fn a_size_over_the_largest_upload_is_err_invalid_size() {
+        assert!(validate(&req(Some(MAX_UPLOAD_BYTES), Some(1440.0)), "0").is_ok());
+        for over in [MAX_UPLOAD_BYTES + 1.0, 11_000_000_000.0] {
+            let r = validate(&req(Some(over), Some(1440.0)), "0").unwrap_err();
+            assert_eq!(r.0, ERR_INVALID_SIZE);
+            assert_eq!(r.1, "Max supported file size is 5363466240 bytes.");
+            assert_eq!(r.2, 400);
+        }
+    }
+
     // ── the body's figure ───────────────────────────────────────────────────
 
     #[test]
     fn a_quote_body_is_read_up_to_four_kib() {
         assert_eq!(QUOTE_BODY_MAX_BYTES, 4096);
         // A quote's honest request is far under the figure.
-        let honest = br#"{"fileSize":11000000000,"retentionPeriod":69000000}"#;
+        let honest = br#"{"fileSize":5363466240,"retentionPeriod":69000000}"#;
         assert!(honest.len() < 100);
         assert!(chunk_fits(0, honest.len()));
         // Exactly the figure is read, in one chunk or in several.

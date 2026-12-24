@@ -27,7 +27,8 @@ OVERLAY_SUBMIT_URL = "https://your-worker.your-account.workers.dev"
 # `wrangler r2 bucket dev-url enable uhrp-prod`).
 PUBLIC_URL_BASE = "https://pub-<your-r2-dev-id>.r2.dev"
 # R2 S3-compat API endpoint host used by the /upload SigV4 presigner
-# (task #4). Format: `<ACCOUNT_ID>.r2.cloudflarestorage.com`.
+# (task #4). Format: `<ACCOUNT_ID>.r2.cloudflarestorage.com`: the host's name
+# alone, no scheme and no slash. Every setting's form: DEPLOYMENT.md, Step 1.
 R2_S3_ENDPOINT_HOST = "<your-account-id>.r2.cloudflarestorage.com"
 # R2 bucket name (mirrors the `UHRP_FILES` r2_buckets binding below).
 # Set here as a var because SigV4 needs the name in the presigned URL path.
@@ -43,9 +44,18 @@ MIN_HOSTING_MINUTES = "15"
 [build]
 command = "worker-build --release"
 
+# The CPU time one invocation may use: five minutes, the platform's most
+# (Workers Paid; on Workers Free a deploy leaves this table out, and the CPU
+# time is 10 ms). The queue's consumer hashes a whole uploaded object in one
+# invocation, up to the 5,363,466,240 bytes /upload admits: 18 MB a second.
+[limits]
+cpu_ms = 300000
+
 # The hourly pass (0.3.5, src/pass.rs): the paid /renew's rows that wait on
 # the overlay's admission of a renewed advert or on the wallet's word for a
-# renewing transaction, at most 20 a run, oldest first. Its tables are
+# renewing transaction, and the paid uploads still owed their advert, at
+# most 20 a run, fewest runs first and then oldest; and the paid uploads
+# whose file was not seen, at most 100 a run, oldest first. Its table is
 # migrations/0002_renewals.sql.
 [triggers]
 crons = ["0 * * * *"]
@@ -84,21 +94,23 @@ bucket_name = "uhrp-prod"
 # queue. The consumer handler lives in `src/lib.rs` (#[event(queue)]);
 # processing is in `src/queue/mod.rs`.
 #
-# max_batch_size=10 + max_batch_timeout=30s is a conservative default: each
-# message triggers a full wallet-infra + overlay round-trip (~3-5s wall time),
-# so larger batches risk hitting the 30s Worker CPU cap under burst load.
+# max_batch_size=1: one message, so at most one object hashed, in each
+# invocation, whose CPU time is [limits] cpu_ms. max_batch_timeout is then
+# not waited for.
 # The producer binding is kept for manual enqueue fallback (tests, reprocess
-# tooling) even though the primary writer is R2 itself. The paid /renew also
-# puts one message on it (0.3.5) when the overlay does not answer a renewed
-# advert's submit: the consumer submits it again, max_retries + 1 = 4
-# deliveries at most.
+# tooling) even though the primary writer is R2 itself. The paid /renew and
+# /advertise also put one message on it when the overlay's admission of the
+# advert is pending: the consumer submits it again, max_retries + 1 = 4
+# deliveries at most; and one when the overlay admitted it inside the
+# request: the consumer fans it out to mainnet peers, once. The hourly pass
+# puts the event of an upload still owed its advert on it again.
 [[queues.producers]]
 binding = "POST_UPLOAD_QUEUE"
 queue = "uhrp-post-upload"
 
 [[queues.consumers]]
 queue = "uhrp-post-upload"
-max_batch_size = 10
+max_batch_size = 1
 max_batch_timeout = 30
 max_retries = 3
 

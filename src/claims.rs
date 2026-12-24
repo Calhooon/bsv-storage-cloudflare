@@ -8,7 +8,8 @@
 //! claims through the middleware's `payment_prefix_gate` (the upsert of
 //! `D1PrefixStore` and its classifying read, in one D1 batch), and its
 //! answer is the middleware's: a win is served; the same transaction again
-//! is the signed `409 ERR_PAYMENT_REPLAYED`; another transaction under a
+//! is the signed `409 ERR_PAYMENT_REPLAYED` (but while its payment has no
+//! word, below); another transaction under a
 //! bound prefix is the signed `400 ERR_PAYMENT_INVALID`; a claim the gate
 //! cannot make (no `CLAIMS` binding, no table, a D1 fault) is the gate's
 //! signed `503 ERR_PAYMENT_UNAVAILABLE` (retryable, the quote kept). A
@@ -24,8 +25,9 @@
 //! bound txid, `released:<txid>`, or `1` for a prefix consumed before
 //! records were bound to a transaction), in the shape the middleware's
 //! `KvPrefixStore` reads and writes. The record this store writes for a won
-//! claim carries [`RECORD_MARK`] in its metadata; a bound record without it
-//! is held in D1 for its transaction whenever it is read. Every claim
+//! claim carries [`RECORD_MARK`] and [`RECORDED_MARK`] in its metadata; a
+//! bound record without the first is held in D1 for its transaction whenever
+//! it is read. Every claim
 //! reads the record first ([`PrefixRecords::read`]) and carries what it
 //! says into D1 with the middleware's own statements before the claim
 //! ([`ClaimLedger::carry_bound`], [`ClaimLedger::carry_unbound`],
@@ -56,13 +58,36 @@
 //! (`released:<txid>`, same key, no expiry, [`PrefixRecords::release`],
 //! when the record is this store's record of that txid), then releases in
 //! D1 ([`ClaimLedger::release`]: the middleware's `D1PrefixStore` release,
-//! which frees the bound transaction's attempt and keeps the binding). The
-//! middleware's door calls it when the wallet storage server answers
-//! `internalizeAction` with an error. A released payer pays again with the
-//! same transaction, once, and with no other, whichever store the build
-//! that answers claims in.
+//! which frees the bound transaction's attempt and keeps the binding). A
+//! claim is released only before the wallet is called with its payment. A
+//! released payer pays again with the same transaction, once, and with no
+//! other, whichever store the build that answers claims in.
+//!
+//! # A payment with no word
+//!
+//! A payment is recorded before the wallet is asked about it, and only a
+//! credit ends its record. The door's claim and its release pass through
+//! [`Door`]: a won claim's payment is recorded `unconfirmed`
+//! ([`UNCONFIRMED_SQL`]) before the door calls the wallet, so the record
+//! stands however the call or the request ends; a claim whose payment cannot
+//! be recorded is released, and is a fault (503), the wallet not called. Any
+//! end of the call but its acceptance is no word: the claim and the record
+//! are kept, and the payer is told what the wallet said
+//! ([`wallet_sentence`]). The same transaction presented again is then asked
+//! of the wallet again, which merges a payment it holds, and is served by
+//! the one request whose write moves the record to `paid`
+//! ([`GRANT_PAID_SQL`]); every other is the 409.
+//!
+//! A claim that stands with no grant row is read as an `unconfirmed` payment:
+//! its request ended before the payment was recorded, or has not come to it
+//! yet. The same transaction presented again writes the record then
+//! ([`UNCONFIRMED_SQL`]), and the wallet is asked. Two things say that a claim is not such a one, and it is
+//! the 409: a grant row, of any state, and a key-value record that does not
+//! carry [`RECORDED_MARK`] ([`Standing`]). A payer is not served another's:
+//! the middleware checks that the payment's output pays this server from the
+//! identity that presents it before it claims the prefix.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 
 use bsv_middleware_cloudflare::core::{PaymentPrefixStore, PrefixClaim, StoreError};
@@ -89,7 +114,10 @@ pub const HOLDS_SQL: &str = "SELECT 1 AS held FROM payment_claims WHERE nonce = 
 /// with its answer's `status` and `answered_at`: the payment was taken and
 /// no renewal was served, and its `renewals` row says what the renewing
 /// step came to. A row left `paid` with `answered_at` null is a win whose
-/// second grant write failed; a win whose first write failed has no row.
+/// request ended, or whose second grant write failed. `unconfirmed` is a
+/// payment the wallet is about to be asked about, or was asked about and has
+/// not credited: `satoshis` is then the price asked, and `uhrp_url`,
+/// `file_size` and `minutes` what it was for.
 pub const GRANTS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS payment_grants (\
     prefix TEXT PRIMARY KEY, txid TEXT NOT NULL, route TEXT NOT NULL, \
     identity_key TEXT NOT NULL, satoshis INTEGER NOT NULL, paid_at INTEGER NOT NULL, \
@@ -98,15 +126,89 @@ pub const GRANTS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS payment_grants (\
     answered_at INTEGER\
 )";
 
-/// The first grant write, once the wallet accepted the payment.
+/// The first grant write, once the wallet accepted the payment. `?6` is the
+/// request's own: the object identifier `/upload` drew before the price (the
+/// grant names the object from its first write on), and on `/renew` a value
+/// drawn for the request ([`request_mark`]), until the answer names the
+/// object. It moves an `unconfirmed` record of the same payment to `paid`,
+/// once. It returns the prefix when this request's grant stands (a write
+/// sent twice is its own, by `?6`), and nothing when another request's does.
 pub const GRANT_PAID_SQL: &str = "INSERT INTO payment_grants \
-    (prefix, txid, route, identity_key, satoshis, paid_at, state) \
-    VALUES (?1, ?2, ?3, ?4, ?5, unixepoch(), 'paid') ON CONFLICT(prefix) DO NOTHING";
+    (prefix, txid, route, identity_key, satoshis, paid_at, state, object_identifier) \
+    VALUES (?1, ?2, ?3, ?4, ?5, unixepoch(), 'paid', ?6) ON CONFLICT(prefix) DO UPDATE SET \
+    route = excluded.route, identity_key = excluded.identity_key, satoshis = excluded.satoshis, \
+    paid_at = excluded.paid_at, state = 'paid', object_identifier = excluded.object_identifier, \
+    uhrp_url = NULL, file_size = NULL, minutes = NULL \
+    WHERE payment_grants.txid = excluded.txid AND (payment_grants.state = 'unconfirmed' \
+    OR (payment_grants.state = 'paid' AND payment_grants.object_identifier = excluded.object_identifier)) \
+    RETURNING prefix";
+
+/// A claimed payment, written before the wallet is asked about it (`?5` the
+/// price asked, `?6` the advert's URL on `/renew`, `?7` the size, `?8` the
+/// minutes): for the transaction the prefix is claimed by, and where the
+/// prefix has no grant row of any state. It returns the prefix when this call
+/// wrote it.
+pub const UNCONFIRMED_SQL: &str = "INSERT INTO payment_grants \
+    (prefix, txid, route, identity_key, satoshis, paid_at, state, uhrp_url, file_size, minutes) \
+    SELECT ?1, ?2, ?3, ?4, ?5, unixepoch(), 'unconfirmed', ?6, ?7, ?8 \
+    WHERE EXISTS (SELECT 1 FROM payment_claims WHERE nonce = ?1 AND txid = ?2) \
+    ON CONFLICT(prefix) DO NOTHING RETURNING prefix";
+
+/// The `unconfirmed` record of a prefix.
+pub const UNCONFIRMED_OF_SQL: &str = "SELECT txid, route, identity_key, satoshis, uhrp_url, \
+    file_size, minutes FROM payment_grants WHERE prefix = ?1 AND state = 'unconfirmed'";
 
 /// The second grant write, once the route answered.
 pub const GRANT_ANSWERED_SQL: &str = "UPDATE payment_grants SET state = ?2, status = ?3, \
     object_identifier = ?4, uhrp_url = ?5, file_size = ?6, minutes = ?7, expiry_time = ?8, \
     answered_at = unixepoch() WHERE prefix = ?1 AND state = 'paid'";
+
+/// How long after the payment a paid upload's file may still be on its way
+/// (seconds): the life of its upload URL (604,000,
+/// `routes::upload::UPLOAD_URL_EXPIRES_SECONDS`), and a day for a PUT that
+/// began inside it and for its event. The pass's first ask after it is its
+/// last.
+pub const FILE_DEADLINE_SECONDS: u64 = 604_000 + 86_400;
+
+/// How long the pass leaves a paid upload to its object's event (seconds):
+/// after the payment, before it first asks for the object, and after the
+/// object was stored, before it puts an event on the queue itself.
+pub const FILE_GRACE_SECONDS: u64 = 900;
+
+/// A paid upload's row, written with its grant when the payment is taken
+/// (`?1` its object identifier, `?2` the payment's txid): the outcome
+/// `awaiting_file`, the pass's `?3` seconds later ([`FILE_GRACE_SECONDS`]);
+/// written only beside the grant of the prefix `?4` that names the object.
+pub const UPLOAD_PAID_SQL: &str = "INSERT INTO renewals \
+    (prefix, payment_txid, outcome, queued_until, created_at, updated_at) \
+    SELECT 'upload:' || ?1, ?2, 'awaiting_file', unixepoch() + ?3, unixepoch(), unixepoch() \
+    WHERE EXISTS (SELECT 1 FROM payment_grants WHERE prefix = ?4 AND object_identifier = ?1) \
+    ON CONFLICT(prefix) DO NOTHING";
+
+/// A paid renewal's row, written with its grant when the payment is taken
+/// (`?1` the prefix, `?2` the payment's txid, `?3` the grant's `?6`): not
+/// made, with no renewing transaction, until one is about to be handed to the
+/// wallet (`crate::renewal::OPEN_SQL`). A request that ends before then
+/// leaves it so, listed for an operator.
+pub const RENEWAL_PAID_SQL: &str = "INSERT INTO renewals \
+    (prefix, payment_txid, outcome, created_at, updated_at) \
+    SELECT ?1, ?2, 'not_made', unixepoch(), unixepoch() \
+    WHERE EXISTS (SELECT 1 FROM payment_grants WHERE prefix = ?1 AND object_identifier = ?3) \
+    ON CONFLICT(prefix) DO NOTHING";
+
+/// What a `/renew`'s first grant write is known by, from the value `drawn`
+/// for the request.
+#[must_use]
+pub fn request_mark(drawn: &str) -> String {
+    format!("request:{drawn}")
+}
+
+/// A paid upload the route refused after its payment (`?1` its object
+/// identifier): `stopped`, listed for an operator.
+pub const UPLOAD_REFUSED_SQL: &str = "UPDATE renewals SET outcome = 'owed', \
+    advert = 'stopped', reason = 'the upload was refused after its payment', \
+    queued_until = NULL, updated_at = unixepoch() WHERE prefix = 'upload:' || ?1 \
+    AND outcome = 'awaiting_file'";
 
 /// The middleware's refusal of a claim, to be signed for the payer.
 #[derive(Debug, Clone, PartialEq)]
@@ -179,11 +281,12 @@ pub trait ClaimLedger {
 }
 
 /// A key-value record as read: its value and whether it carries
-/// [`RECORD_MARK`].
+/// [`RECORD_MARK`] and [`RECORDED_MARK`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stored {
     pub value: String,
     pub marked: bool,
+    pub recorded: bool,
 }
 
 /// The key-value side of the store.
@@ -208,6 +311,11 @@ pub trait PrefixRecords {
 /// The metadata of the record this store writes for a won claim.
 pub const RECORD_MARK: (&str, &str) = ("ledger", "d1");
 
+/// Beside [`RECORD_MARK`]: the claim's payment is recorded before the wallet
+/// is asked about it, so while the claim has no grant row the wallet was not
+/// asked.
+pub const RECORDED_MARK: (&str, &str) = ("payment", "recorded");
+
 /// What [`PrefixRecords::record`] does with the record it finds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recording {
@@ -224,6 +332,32 @@ impl Recording {
             Record::Released(t) if t == txid => Recording::Write,
             Record::Bound(t) if t == txid && found.marked => Recording::Write,
             _ => Recording::Refused,
+        }
+    }
+}
+
+/// What the key-value record says of a claim that stands, met by its own
+/// transaction again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The claim's record is not written: its request ended before that, or
+    /// has not come to it yet.
+    Unwritten,
+    /// The claim's record, with [`RECORDED_MARK`].
+    Written,
+    /// Any other record: the claim alone answers (the 409).
+    Closed,
+}
+
+impl Standing {
+    pub fn judge(found: Option<&Stored>, txid: &str) -> Standing {
+        let Some(found) = found else {
+            return Standing::Unwritten;
+        };
+        match Record::parse(&found.value) {
+            Record::Released(t) if t == txid => Standing::Unwritten,
+            Record::Bound(t) if t == txid && found.recorded => Standing::Written,
+            _ => Standing::Closed,
         }
     }
 }
@@ -272,6 +406,8 @@ pub struct PaidPrefixStore<L, R> {
     ledger: L,
     records: R,
     refusal: RefCell<Option<Refusal>>,
+    replayed: RefCell<Option<String>>,
+    standing: Cell<Standing>,
     won: RefCell<Option<Won>>,
 }
 
@@ -281,6 +417,8 @@ impl<L: ClaimLedger, R: PrefixRecords> PaidPrefixStore<L, R> {
             ledger,
             records,
             refusal: RefCell::new(None),
+            replayed: RefCell::new(None),
+            standing: Cell::new(Standing::Closed),
             won: RefCell::new(None),
         }
     }
@@ -289,6 +427,12 @@ impl<L: ClaimLedger, R: PrefixRecords> PaidPrefixStore<L, R> {
     /// or when the gate could not make it (its 503).
     pub fn take_refusal(&self) -> Option<Refusal> {
         self.refusal.borrow_mut().take()
+    }
+
+    /// The payment's transaction when the claim was refused because that
+    /// transaction already holds the prefix (the 409).
+    pub fn replayed(&self) -> Option<String> {
+        self.replayed.borrow().clone()
     }
 
     /// This request's won claim, if it was won and not released.
@@ -310,7 +454,7 @@ impl<L: ClaimLedger, R: PrefixRecords> PaidPrefixStore<L, R> {
         prefix: &str,
         txid: &str,
         agent: &str,
-    ) -> Result<Option<Record>, StoreError> {
+    ) -> Result<Option<Stored>, StoreError> {
         let Some(stored) = self.records.read(prefix).await? else {
             return Ok(None);
         };
@@ -333,7 +477,45 @@ impl<L: ClaimLedger, R: PrefixRecords> PaidPrefixStore<L, R> {
                 }
             }
         }
-        Ok(Some(record))
+        Ok(Some(stored))
+    }
+
+    /// Whether the claim that refused this request as `txid`'s own may be one
+    /// whose payment was not recorded ([`Standing`]), its key-value record
+    /// written first when it has none. The grant row's write decides
+    /// ([`UNCONFIRMED_SQL`]).
+    async fn unrecorded(&self, prefix: &str, txid: &str, agent: &str) -> Result<bool, StoreError> {
+        match self.standing.get() {
+            Standing::Closed => Ok(false),
+            Standing::Written => Ok(true),
+            Standing::Unwritten => self
+                .records
+                .record(prefix, txid, agent)
+                .await
+                .map(|()| true),
+        }
+    }
+
+    /// Drops the refusal of this request's claim: it is not the answer.
+    fn drop_refusal(&self) {
+        *self.refusal.borrow_mut() = None;
+        *self.replayed.borrow_mut() = None;
+    }
+
+    /// The claim of a transaction that holds its prefix, taken up again by
+    /// this request (an `unconfirmed` payment presented again): it is this
+    /// request's won claim. False when this request's claim was not refused
+    /// as `txid`'s own.
+    pub fn retake(&self, prefix: &str, txid: &str) -> bool {
+        if self.replayed.borrow().as_deref() != Some(txid) {
+            return false;
+        }
+        self.drop_refusal();
+        *self.won.borrow_mut() = Some(Won {
+            prefix: prefix.to_string(),
+            txid: txid.to_string(),
+        });
+        true
     }
 
     /// Both stores' release: the key-value record first, then D1. A failed
@@ -369,12 +551,19 @@ impl<L: ClaimLedger, R: PrefixRecords> PaymentPrefixStore for PaidPrefixStore<L,
         };
         // The middleware answers a row bound to no transaction as it answers
         // the same transaction (409); a `1` record is that row.
-        let claim = match (claim, &record) {
-            (PrefixClaim::SameTransaction, Some(Record::Unbound)) => PrefixClaim::Unknown,
-            (claim, _) => claim,
+        let unbound = record
+            .as_ref()
+            .is_some_and(|r| Record::parse(&r.value) == Record::Unbound);
+        let claim = match claim {
+            PrefixClaim::SameTransaction if unbound => PrefixClaim::Unknown,
+            claim => claim,
         };
         if claim != PrefixClaim::Won {
             *self.refusal.borrow_mut() = refusal;
+            if claim == PrefixClaim::SameTransaction {
+                *self.replayed.borrow_mut() = Some(txid.to_string());
+                self.standing.set(Standing::judge(record.as_ref(), txid));
+            }
             return Ok(claim);
         }
         if let Err(e) = self.records.record(prefix, txid, agent).await {
@@ -403,6 +592,124 @@ impl<L: ClaimLedger, R: PrefixRecords> PaymentPrefixStore for PaidPrefixStore<L,
         }
         Ok(())
     }
+}
+
+/// The store as the payment door is given it. A claim is the store's, its
+/// payment recorded before the claim is answered, and the transaction of an
+/// `unconfirmed` payment wins its own claim again, as does one whose claim
+/// stands with no record, which is written then. The door asks for a release
+/// once the wallet was called; the claim is kept.
+pub struct Door<'s, S, W> {
+    store: &'s S,
+    unconfirmed: Option<String>,
+    record: W,
+    asked: Cell<bool>,
+}
+
+impl<'s, S, W> Door<'s, S, W> {
+    /// `unconfirmed` is the transaction of the prefix's `unconfirmed`
+    /// record, when it has one; `record` writes that record for a claim, and
+    /// answers whether it did (false: the prefix has a grant row).
+    pub fn new(store: &'s S, unconfirmed: Option<String>, record: W) -> Self {
+        Self {
+            store,
+            unconfirmed,
+            record,
+            asked: Cell::new(false),
+        }
+    }
+
+    /// Whether the claim was won and its payment recorded, so that the wallet
+    /// was asked.
+    pub fn asked(&self) -> bool {
+        self.asked.get()
+    }
+}
+
+impl<L, R, W> Door<'_, PaidPrefixStore<L, R>, W>
+where
+    L: ClaimLedger,
+    R: PrefixRecords,
+    W: AsyncFn(&Won) -> Result<bool, StoreError>,
+{
+    /// The record of a payment whose claim stands with none: whether this
+    /// request wrote it. A fault leaves the claim held, another request's, and
+    /// is the answer in place of the claim's refusal: the same payment is sent
+    /// again.
+    async fn record_standing(&self, claim: &Won, agent: &str) -> Result<bool, StoreError> {
+        let written = match self
+            .store
+            .unrecorded(&claim.prefix, &claim.txid, agent)
+            .await
+        {
+            Ok(true) => (self.record)(claim).await,
+            closed => closed,
+        };
+        if written.is_err() {
+            self.store.drop_refusal();
+        }
+        written
+    }
+}
+
+impl<L, R, W> PaymentPrefixStore for Door<'_, PaidPrefixStore<L, R>, W>
+where
+    L: ClaimLedger,
+    R: PrefixRecords,
+    W: AsyncFn(&Won) -> Result<bool, StoreError>,
+{
+    async fn claim_prefix(
+        &self,
+        prefix: &str,
+        txid: &str,
+        agent: &str,
+    ) -> Result<PrefixClaim, StoreError> {
+        let won = Won {
+            prefix: prefix.to_string(),
+            txid: txid.to_string(),
+        };
+        let claim = match self.store.claim_prefix(prefix, txid, agent).await? {
+            PrefixClaim::Won => {
+                if let Err(e) = (self.record)(&won).await {
+                    if let Err(released) = self.store.release_prefix(prefix, txid).await {
+                        log(&format!(
+                            "payment prefix: the payment's record and the release both failed: {released}"
+                        ));
+                    }
+                    return Err(e);
+                }
+                PrefixClaim::Won
+            }
+            PrefixClaim::SameTransaction => {
+                let recorded = self.unconfirmed.as_deref() == Some(txid)
+                    || self.record_standing(&won, agent).await?;
+                if recorded && self.store.retake(prefix, txid) {
+                    PrefixClaim::Won
+                } else {
+                    PrefixClaim::SameTransaction
+                }
+            }
+            claim => claim,
+        };
+        self.asked.set(claim == PrefixClaim::Won);
+        Ok(claim)
+    }
+
+    async fn release_prefix(&self, _prefix: &str, _txid: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+/// How the payment door's text begins when the wallet storage server
+/// answered with an error object: its code or name next, then its sentence.
+const WALLET_ERROR: &str = "Transport error: RPC error: JSON-RPC error";
+
+/// The wallet's own sentence in the payment door's `description`, when the
+/// wallet answered with one. It is told to the payer and decides nothing.
+#[must_use]
+pub fn wallet_sentence(description: Option<&str>) -> Option<&str> {
+    let (_, sentence) = description?.strip_prefix(WALLET_ERROR)?.split_once(": ")?;
+    Some(sentence).filter(|s| !s.is_empty())
 }
 
 fn log(message: &str) {
@@ -574,8 +881,8 @@ mod worker_sides {
         async fn put(&self, prefix: &str, value: &str, marked: bool) -> Result<(), StoreError> {
             let put = self.kv.put(&Self::key(prefix), value).map_err(d1)?;
             let put = if marked {
-                let (name, mark) = RECORD_MARK;
-                put.metadata(serde_json::json!({ name: mark }))
+                let ((name, mark), (payment, recorded)) = (RECORD_MARK, RECORDED_MARK);
+                put.metadata(serde_json::json!({ name: mark, payment: recorded }))
                     .map_err(d1)?
             } else {
                 put
@@ -592,10 +899,12 @@ mod worker_sides {
                 .text_with_metadata::<Value>()
                 .await
                 .map_err(d1)?;
-            let (name, mark) = RECORD_MARK;
+            let has =
+                |(name, mark): (&str, &str)| metadata.as_ref().is_some_and(|m| m[name] == mark);
             Ok(value.map(|value| Stored {
                 value,
-                marked: metadata.is_some_and(|m| m[name] == mark),
+                marked: has(RECORD_MARK),
+                recorded: has(RECORDED_MARK),
             }))
         }
 
@@ -643,11 +952,95 @@ pub struct Granted {
     pub expiry_time: Option<u64>,
 }
 
-/// The grant's two writes, in the `CLAIMS` database. Each is logged on
-/// failure and never changes the route's answer.
+/// What a paid request asks for: with the route and the payer, what an
+/// `unconfirmed` payment is recorded for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Asked {
+    pub uhrp_url: Option<String>,
+    pub file_size: f64,
+    pub minutes: f64,
+}
+
+/// An `unconfirmed` payment's record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unconfirmed {
+    pub txid: String,
+    route: String,
+    identity_key: String,
+    satoshis: f64,
+    uhrp_url: Option<String>,
+    file_size: f64,
+    minutes: f64,
+}
+
+impl Unconfirmed {
+    /// Whether `identity_key` is its payer.
+    #[must_use]
+    pub fn is_of(&self, identity_key: &str) -> bool {
+        self.identity_key == identity_key
+    }
+
+    /// A row of [`UNCONFIRMED_OF_SQL`].
+    #[must_use]
+    pub fn read(row: &Value) -> Option<Self> {
+        let text = |name: &str| row[name].as_str().map(str::to_string);
+        Some(Self {
+            txid: text("txid")?,
+            route: text("route")?,
+            identity_key: text("identity_key")?,
+            satoshis: row["satoshis"].as_f64()?,
+            uhrp_url: text("uhrp_url"),
+            file_size: row["file_size"].as_f64()?,
+            minutes: row["minutes"].as_f64()?,
+        })
+    }
+
+    /// The price of a request that presents this payment again, `price` now:
+    /// for what it was paid for, not more than the price it was paid at.
+    #[must_use]
+    pub fn price(&self, route: &str, identity_key: &str, asked: &Asked, price: u64) -> u64 {
+        let same = self.route == route
+            && self.identity_key == identity_key
+            && self.uhrp_url == asked.uhrp_url
+            && self.file_size == asked.file_size
+            && self.minutes == asked.minutes;
+        if same && self.satoshis >= 1.0 {
+            price.min(self.satoshis as u64)
+        } else {
+            price
+        }
+    }
+}
+
+/// What the first grant write came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    /// This request's grant stands.
+    Written,
+    /// Another request's grant of the same payment stands.
+    Another,
+    /// The write failed.
+    Failed,
+}
+
+/// The grant's two writes, in the `CLAIMS` database. The first and the
+/// payment's row in `renewals` are written together, in one transaction, so
+/// neither stands without the other.
 pub mod grants {
     use super::*;
-    use worker::D1Database;
+    use worker::{D1Database, D1PreparedStatement, D1Result};
+
+    /// The statements in one transaction: all written, or none.
+    async fn together(
+        db: &D1Database,
+        all: Vec<D1PreparedStatement>,
+    ) -> Result<Vec<D1Result>, String> {
+        let results = db.batch(all).await.map_err(|e| e.to_string())?;
+        match results.iter().find(|r| !r.success()) {
+            Some(failed) => Err(failed.error().unwrap_or_default()),
+            None => Ok(results),
+        }
+    }
 
     fn num(n: Option<u64>) -> wasm_bindgen::JsValue {
         match n {
@@ -663,31 +1056,106 @@ pub mod grants {
         }
     }
 
-    /// The wallet accepted the payment for `won` on `route`.
+    /// The wallet accepted the payment for `won` on `route`: the grant, known
+    /// by the request's `own` value, and its row naming the payment: an
+    /// `/upload`'s awaiting its file, a `/renew`'s not made yet. False when
+    /// another request's grant of the payment stands.
     pub async fn paid(
         db: &D1Database,
         won: &Won,
         route: &str,
         identity_key: &str,
         satoshis: u64,
-    ) -> Result<(), String> {
-        db.prepare(GRANT_PAID_SQL)
+        own: Option<&str>,
+    ) -> Result<bool, String> {
+        let mut writes = vec![db
+            .prepare(GRANT_PAID_SQL)
             .bind(&[
                 won.prefix.as_str().into(),
                 won.txid.as_str().into(),
                 route.into(),
                 identity_key.into(),
                 num(Some(satoshis)),
+                text(own),
             ])
+            .map_err(|e| e.to_string())?];
+        let (prefix, txid) = (won.prefix.as_str().into(), won.txid.as_str().into());
+        let row = match own {
+            Some(own) if route == "/renew" => {
+                db.prepare(RENEWAL_PAID_SQL)
+                    .bind(&[prefix, txid, own.into()])
+            }
+            Some(object_identifier) => db.prepare(UPLOAD_PAID_SQL).bind(&[
+                object_identifier.into(),
+                txid,
+                num(Some(FILE_GRACE_SECONDS)),
+                prefix,
+            ]),
+            None => return together(db, writes).await.map(|r| stands(&r)),
+        };
+        writes.push(row.map_err(|e| e.to_string())?);
+        together(db, writes).await.map(|r| stands(&r))
+    }
+
+    /// Whether the grant's write returned its prefix.
+    fn stands(results: &[D1Result]) -> bool {
+        results
+            .first()
+            .and_then(|r| r.results::<Value>().ok())
+            .is_some_and(|rows| !rows.is_empty())
+    }
+
+    /// The prefix's `unconfirmed` record, if it has one.
+    pub async fn unconfirmed_of(
+        db: &D1Database,
+        prefix: &str,
+    ) -> Result<Option<Unconfirmed>, String> {
+        db.prepare(UNCONFIRMED_OF_SQL)
+            .bind(&[prefix.into()])
             .map_err(|e| e.to_string())?
-            .run()
+            .first::<Value>(None)
             .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map(|row| row.as_ref().and_then(Unconfirmed::read))
+            .map_err(|e| e.to_string())
+    }
+
+    /// The record of `won`'s payment, before the wallet is asked about it:
+    /// tried twice. Whether this call wrote it: false when the prefix has a
+    /// grant row, a first try's whose answer was lost among them.
+    pub async fn unconfirmed(
+        db: &D1Database,
+        won: &Won,
+        route: &str,
+        identity_key: &str,
+        price: u64,
+        asked: &Asked,
+    ) -> Result<bool, String> {
+        let write = || async {
+            db.prepare(UNCONFIRMED_SQL)
+                .bind(&[
+                    won.prefix.as_str().into(),
+                    won.txid.as_str().into(),
+                    route.into(),
+                    identity_key.into(),
+                    num(Some(price)),
+                    text(asked.uhrp_url.as_deref()),
+                    wasm_bindgen::JsValue::from_f64(asked.file_size),
+                    wasm_bindgen::JsValue::from_f64(asked.minutes),
+                ])
+                .map_err(|e| e.to_string())?
+                .first::<Value>(None)
+                .await
+                .map(|row| row.is_some())
+                .map_err(|e| e.to_string())
+        };
+        match write().await {
+            Ok(written) => Ok(written),
+            Err(_) => write().await,
+        }
     }
 
     /// The route answered `status`, granting `granted`: `granted` for a 2xx,
-    /// `refused` otherwise (`/upload`).
+    /// `refused` otherwise, the upload's row then `stopped` (`/upload`).
     pub async fn answered(
         db: &D1Database,
         won: &Won,
@@ -710,7 +1178,8 @@ pub mod grants {
         status: u16,
         granted: &Granted,
     ) -> Result<(), String> {
-        db.prepare(GRANT_ANSWERED_SQL)
+        let mut writes = vec![db
+            .prepare(GRANT_ANSWERED_SQL)
             .bind(&[
                 won.prefix.as_str().into(),
                 state.into(),
@@ -724,11 +1193,15 @@ pub mod grants {
                     .unwrap_or(wasm_bindgen::JsValue::NULL),
                 num(granted.expiry_time),
             ])
-            .map_err(|e| e.to_string())?
-            .run()
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map_err(|e| e.to_string())?];
+        if let ("refused", Some(object_identifier)) = (state, &granted.object_identifier) {
+            writes.push(
+                db.prepare(UPLOAD_REFUSED_SQL)
+                    .bind(&[object_identifier.as_str().into()])
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        together(db, writes).await.map(|_| ())
     }
 }
 
@@ -736,6 +1209,56 @@ pub mod grants {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn the_wallets_sentence_is_read_unchanged() {
+        for (told, sentence) in [
+            (" -32602: refused: not final", "refused: not final"),
+            (" -32603: An internal error.", "An internal error."),
+            (" (TypeError): x", "x"),
+            (": x", "x"),
+        ] {
+            let text = format!("Transport error: RPC error: JSON-RPC error{told}");
+            assert_eq!(wallet_sentence(Some(&text)), Some(sentence), "{text}");
+        }
+        for none in [
+            "Transport error: RPC error: JSON-RPC error -32602: ",
+            "Transport error: Storage server returned 500: JSON-RPC error -32602: x",
+            "Transport error: Fetch error: timed out",
+            "",
+        ] {
+            assert_eq!(wallet_sentence(Some(none)), None, "{none}");
+        }
+        assert_eq!(wallet_sentence(None), None);
+    }
+
+    #[test]
+    fn a_payment_presented_again_is_priced_as_it_was_paid() {
+        let paid = Unconfirmed {
+            txid: "t".into(),
+            route: "/upload".into(),
+            identity_key: "k".into(),
+            satoshis: 5000.0,
+            uhrp_url: None,
+            file_size: 10.0,
+            minutes: 60.0,
+        };
+        let asked = Asked {
+            uhrp_url: None,
+            file_size: 10.0,
+            minutes: 60.0,
+        };
+        assert_eq!(paid.price("/upload", "k", &asked, 5600), 5000);
+        assert_eq!(paid.price("/upload", "k", &asked, 4000), 4000);
+        // For anything else it is the price now.
+        assert_eq!(paid.price("/renew", "k", &asked, 5600), 5600);
+        assert_eq!(paid.price("/upload", "other", &asked, 5600), 5600);
+        let more = Asked {
+            minutes: 61.0,
+            ..asked
+        };
+        assert_eq!(paid.price("/upload", "k", &more, 5600), 5600);
+    }
 
     #[test]
     fn a_record_reads_in_the_three_shapes() {
@@ -771,6 +1294,32 @@ mod tests {
                 GRANTS_SCHEMA.to_string(),
             ]
         );
+    }
+
+    /// An upload's grant and its row are one transaction, as are its refusal
+    /// and its row's stop.
+    #[test]
+    fn an_uploads_grant_and_its_row_are_written_together() {
+        let src = include_str!("claims.rs");
+        let of = |name: &str| {
+            let f = &src[src.find(name).unwrap()..];
+            &f[..f.find("\n    }\n").unwrap()]
+        };
+        for (name, grant, row) in [
+            ("pub async fn paid(", "GRANT_PAID_SQL", "RENEWAL_PAID_SQL"),
+            (
+                "pub async fn answered_as(",
+                "GRANT_ANSWERED_SQL",
+                "UPLOAD_REFUSED_SQL",
+            ),
+        ] {
+            let f = of(name);
+            assert!(f.contains(grant) && f.contains(row), "{name}");
+            assert!(f.contains("UPLOAD_"), "{name}");
+            assert!(f.contains("together(db, writes).await"), "{name}");
+            assert!(!f.contains(".run()"), "{name}");
+        }
+        assert!(of("async fn together(").contains("db.batch(all).await"));
     }
 
     #[test]
@@ -811,6 +1360,7 @@ mod tests {
         let at = |value: &str, marked: bool| Stored {
             value: value.into(),
             marked,
+            recorded: marked,
         };
         assert_eq!(Recording::judge(None, "a"), Recording::Write);
         assert_eq!(

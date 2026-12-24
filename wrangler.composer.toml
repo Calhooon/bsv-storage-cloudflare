@@ -41,9 +41,18 @@ MIN_HOSTING_MINUTES = "15"
 # (overlay/chaintracks pin 0.7.5); a mismatched trio fails at deploy.
 command = "cargo install -q worker-build@0.8.4 && worker-build --release"
 
+# The CPU time one invocation may use: five minutes, the platform's most
+# (Workers Paid; on Workers Free a deploy leaves this table out, and the CPU
+# time is 10 ms). The queue's consumer hashes a whole uploaded object in one
+# invocation, up to the 5,363,466,240 bytes /upload admits: 18 MB a second.
+[limits]
+cpu_ms = 300000
+
 # The hourly pass (0.3.5, src/pass.rs): the paid /renew's rows that wait on
 # the overlay's admission of a renewed advert or on the wallet's word for a
-# renewing transaction, at most 20 a run, oldest first. Its tables are
+# renewing transaction, and the paid uploads still owed their advert, at
+# most 20 a run, fewest runs first and then oldest; and the paid uploads
+# whose file was not seen, at most 100 a run, oldest first. Its tables are
 # migrations/0002_renewals.sql.
 [triggers]
 crons = ["0 * * * *"]
@@ -92,7 +101,7 @@ queue = "composer-post-upload"
 
 [[queues.consumers]]
 queue = "composer-post-upload"
-max_batch_size = 10
+max_batch_size = 1
 max_batch_timeout = 30
 max_retries = 3
 

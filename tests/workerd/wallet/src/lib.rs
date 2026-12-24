@@ -7,9 +7,14 @@
 //!   through the middleware's `process_auth`, and the JSON-RPC methods the
 //!   payment door calls. `internalizeAction` waits `WALLET_DELAY_MS` (so
 //!   simultaneous payments overlap), counts each call by its transaction
-//!   (`GET /calls?txid=` answers the count), and answers `accepted: true`,
-//!   an error while `/mode?fail=1` is in force, or `accepted: false` while
-//!   `/mode?reject=1` is;
+//!   and keeps which it took (`GET /calls?tx=` answers both), and answers
+//!   `accepted: true`, or as the `/mode` in force has it: a refused argument
+//!   (`fail=1`, or with a `data.code`, the mode's own name: `ERR_…=1`), a
+//!   refusal of the call (`absent=1`), `accepted: false` (`reject=1`), an
+//!   internal error
+//!   (`fault=1`), a payment taken and no answer (`drop=1`, an HTTP 500), one
+//!   taken and a result without `accepted` (`mute=1`), or one taken and its
+//!   answer held for 3 s (`hold=1`);
 //! - the wallet storage server's side of `/renew`: `listOutputs` answers the
 //!   advert seeded by `POST /advert` (by its `uhrp_url_` tag),
 //!   `createAction` spends it (only while it is the advert's current
@@ -23,8 +28,14 @@
 //!   the advert's size, or another `size`, or none) in the R2 bucket the
 //!   storage Worker reads (`GET /object?key=` answers its etag and upload
 //!   time);
-//! - knobs (`/knob?create=&process=&overlay=`, each empty for the normal
-//!   answer): `createAction` refuses as a spent advert does (`spent`) or
+//! - the wallet storage server's side of an uploaded object's advert:
+//!   `createAction` with no explicit input answers a template with none, and
+//!   `processAction` lists the new advert by its `uhrp_url_` and its
+//!   `object_identifier_` tags (its knob holds here too: `refuse` and
+//!   `failed` list nothing);
+//! - knobs (`/knob?list=&create=&process=&overlay=`, each empty for the normal
+//!   answer): `listOutputs` fails (`down`); `createAction` fails (`down`), refuses as a spent advert does
+//!   (`spent`) or
 //!   answers a template the Worker cannot sign (`unsignable`), or holds its
 //!   answer 1.5 s with the advert locked (`hold`), or orders two renewals of
 //!   one advert (`gate`: the createAction that locks the advert answers once
@@ -105,6 +116,26 @@ fn spent(outpoint: &str) -> Value {
     })
 }
 
+/// `internalizeAction`'s refusal in the mode `mode`, when it is one.
+fn internalize_refusal(mode: &str) -> Option<Value> {
+    match mode {
+        "fail" => Some(json!({
+            "code": -32602,
+            "message": "internalizeAction: the stand-in wallet refuses this payment",
+        })),
+        "absent" => Some(json!({
+            "code": -32001,
+            "message": "internalizeAction: the stand-in wallet does not find it",
+        })),
+        code if code.starts_with("ERR_") => Some(json!({
+            "code": -32602,
+            "message": format!("internalizeAction: the stand-in wallet answers {code}"),
+            "data": { "code": code },
+        })),
+        _ => None,
+    }
+}
+
 /// A public test key; this server's identity.
 const WALLET_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000002";
 
@@ -133,7 +164,10 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 .text()
                 .await?
                 .unwrap_or_default();
-            return Response::from_json(&json!({ "calls": count.parse::<u64>().unwrap_or(0) }));
+            let taken = kv.get(&format!("taken:{key}")).text().await?.is_some();
+            return Response::from_json(
+                &json!({ "calls": count.parse::<u64>().unwrap_or(0), "taken": taken }),
+            );
         }
         "/advert" if req.method() == worker::Method::Post => {
             let mut req = req;
@@ -179,7 +213,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             };
         }
         "/knob" => {
-            for name in ["create", "process", "overlay"] {
+            for name in ["list", "create", "process", "overlay"] {
                 if let Some(value) = url.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v) {
                     kv.put(&format!("knob:{name}"), value.to_string())?
                         .execute()
@@ -187,6 +221,7 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 }
             }
             return Response::from_json(&json!({
+                "list": knob(&kv, "list").await?,
                 "create": knob(&kv, "create").await?,
                 "process": knob(&kv, "process").await?,
                 "overlay": knob(&kv, "overlay").await?,
@@ -229,15 +264,13 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         }
         "/lookup" => return Response::from_json(&json!({ "type": "output-list", "outputs": [] })),
         "/mode" => {
-            let fail = url.query_pairs().any(|(k, v)| k == "fail" && v == "1");
-            let reject = url.query_pairs().any(|(k, v)| k == "reject" && v == "1");
-            let mode = match (fail, reject) {
-                (true, _) => "1",
-                (_, true) => "reject",
-                _ => "0",
-            };
-            kv.put("fail", mode)?.execute().await?;
-            return Response::from_json(&json!({ "fail": fail, "reject": reject }));
+            let mode = url
+                .query_pairs()
+                .find(|(_, v)| v == "1")
+                .map(|(k, _)| k.into_owned())
+                .unwrap_or_default();
+            kv.put("mode", &mode)?.execute().await?;
+            return Response::from_json(&json!({ "mode": mode }));
         }
         _ => {}
     }
@@ -280,15 +313,31 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
             kv.put(&key, (n + 1).to_string())?.execute().await?;
-            match kv.get("fail").text().await?.as_deref() {
-                Some("1") => {
-                    Err(json!({ "code": -32000, "message": "the stand-in wallet is failing" }))
+            let mode = kv.get("mode").text().await?.unwrap_or_default();
+            let refusal = internalize_refusal(&mode);
+            if refusal.is_none() && !matches!(mode.as_str(), "fault" | "reject") {
+                let taken = key.replacen("calls:", "taken:", 1);
+                kv.put(&taken, "1")?.execute().await?;
+            }
+            match mode.as_str() {
+                _ if refusal.is_some() => Err(refusal.unwrap_or_default()),
+                "fault" => {
+                    Err(json!({ "code": -32603, "message": "An internal error has occurred." }))
                 }
-                Some("reject") => Ok(json!({ "accepted": false })),
+                "drop" => return Response::error("the stand-in wallet lost the answer", 500),
+                "mute" => Ok(json!({})),
+                "hold" => {
+                    Delay::from(std::time::Duration::from_secs(3)).await;
+                    Ok(json!({ "accepted": true }))
+                }
+                "reject" => Ok(json!({ "accepted": false })),
                 _ => Ok(json!({ "accepted": true })),
             }
         }
         Some("listOutputs") => {
+            if knob(&kv, "list").await? == "down" {
+                return failing(session, &id);
+            }
             let tag = call["params"][1]["tags"][0]
                 .as_str()
                 .unwrap_or_default()
@@ -319,6 +368,16 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         Some("createAction") => {
             let args = &call["params"][1];
             let outpoint = args["inputs"][0]["outpoint"].as_str().unwrap_or_default();
+            let create = knob(&kv, "create").await?;
+            if create == "down" {
+                return failing(session, &id);
+            }
+            if outpoint.is_empty() {
+                if create == "hold" {
+                    Delay::from(std::time::Duration::from_millis(1500)).await;
+                }
+                return new_advert(&kv, session, &id, &args["outputs"][0]).await;
+            }
             let tag = kv
                 .get(&format!("outpoint:{outpoint}"))
                 .text()
@@ -326,7 +385,6 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 .unwrap_or_default();
             bump(&kv, &format!("createAction:{tag}")).await?;
             let a = get_json(&kv, &format!("advert:{tag}")).await?;
-            let create = knob(&kv, "create").await?;
             if a.is_null() {
                 Err(json!({ "code": -32000, "message": "the outpoint is not spendable" }))
             } else if create == "spent"
@@ -396,7 +454,36 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             let mut a = get_json(&kv, &format!("advert:{tag}")).await?;
             let process = knob(&kv, "process").await?;
             let spent_outpoint = pending["outpoint"].as_str().unwrap_or_default().to_string();
-            if a.is_null() || pending.is_null() {
+            if pending["new"] == true && process == "refuse" {
+                Err(json!({
+                    "code": -32602,
+                    "message": "processAction: the transaction does not match its action",
+                }))
+            } else if pending["new"] == true && process == "failed" {
+                kv.put(&format!("req:{txid}"), "invalid")?.execute().await?;
+                Ok(json!({ "sendWithResults": [{ "txid": txid, "status": "failed" }] }))
+            } else if a.is_null() && pending["new"] == true {
+                for t in pending["tags"].as_array().into_iter().flatten() {
+                    let t = t.as_str().unwrap_or_default();
+                    if t.starts_with("uhrp_url_") || t.starts_with("object_identifier_") {
+                        let advert = json!({
+                            "tag": t, "txid": txid, "vout": 0, "tags": pending["tags"],
+                            "lockingScript": pending["lockingScript"], "beef": EMPTY_BEEF,
+                        });
+                        put_json(&kv, &format!("advert:{t}"), &advert).await?;
+                    }
+                }
+                let status = match process.as_str() {
+                    "untaken" => "unsent",
+                    "lost" => "sending",
+                    _ => "unmined",
+                };
+                kv.put(&format!("req:{txid}"), status)?.execute().await?;
+                if process == "lost" {
+                    return Response::error("the stand-in wallet lost the answer", 500);
+                }
+                Ok(json!({ "sendWithResults": [{ "txid": txid, "status": "sending" }] }))
+            } else if a.is_null() || pending.is_null() {
                 Err(json!({ "code": -32000, "message": "no such action" }))
             } else if process == "refuse" {
                 // A refusal by name before anything is recorded.
@@ -479,11 +566,61 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         Ok(result) => json!({ "jsonrpc": "2.0", "result": result, "id": id }),
         Err(error) => json!({ "jsonrpc": "2.0", "error": error, "id": id }),
     };
+    rpc(session, &reply)
+}
+
+/// A BEEF of no proof and no transaction.
+const EMPTY_BEEF: [u8; 6] = [0x01, 0x00, 0xbe, 0xef, 0x00, 0x00];
+
+type Session = Option<bsv_middleware_cloudflare::middleware::auth::AuthSession>;
+
+fn rpc(session: Session, reply: &Value) -> Result<Response> {
     match session {
-        Some(s) => sign_json_response(&reply, 200, &[], &s)
+        Some(s) => sign_json_response(reply, 200, &[], &s)
             .map_err(|e| worker::Error::RustError(e.to_string())),
-        None => Response::from_json(&reply),
+        None => Response::from_json(reply),
     }
+}
+
+/// `createAction` while the wallet storage server is failing.
+fn failing(session: Session, id: &Value) -> Result<Response> {
+    let error = json!({ "code": -32000, "message": "the stand-in wallet is failing" });
+    rpc(
+        session,
+        &json!({ "jsonrpc": "2.0", "error": error, "id": id }),
+    )
+}
+
+/// `createAction` for a new advert: a template with no input.
+async fn new_advert(
+    kv: &worker::kv::KvStore,
+    session: Session,
+    id: &Value,
+    out: &Value,
+) -> Result<Response> {
+    let n = count(kv, "new-advert").await? + 1;
+    bump(kv, "new-advert").await?;
+    let reference = format!("ref-new-{n}");
+    put_json(
+        kv,
+        &format!("pending:{reference}"),
+        &json!({ "new": true, "lockingScript": out["lockingScript"], "tags": out["tags"] }),
+    )
+    .await?;
+    let result = json!({
+        "inputBeef": EMPTY_BEEF,
+        "inputs": [],
+        "outputs": [{ "vout": 0, "satoshis": 1, "lockingScript": out["lockingScript"] }],
+        "version": 1,
+        // Each advert its own transaction.
+        "lockTime": n,
+        "reference": reference,
+        "derivationPrefix": "",
+    });
+    rpc(
+        session,
+        &json!({ "jsonrpc": "2.0", "result": result, "id": id }),
+    )
 }
 
 async fn knob(kv: &worker::kv::KvStore, name: &str) -> Result<String> {

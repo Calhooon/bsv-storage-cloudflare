@@ -8,10 +8,12 @@
 //! **One deliberate hardening deviation** (the-composer #43): the presigned
 //! PUT additionally signs `content-length = fileSize`, so R2 rejects any
 //! upload whose size differs from what was quoted and paid. The TS reference
-//! binds nothing about size (see [`required_put_headers`]). `requiredHeaders`
-//! in the response gains a third `content-length` entry accordingly (the
-//! parity fixture treats the map as `$VOLATILE:string_map$`, so the parity
-//! contract is unaffected).
+//! binds nothing about size (see [`required_put_headers`]). It signs
+//! `if-none-match: *` too, so R2 stores one file under an upload URL and
+//! answers a second PUT 412. `requiredHeaders` in the response gains a
+//! `content-length` and an `if-none-match` entry accordingly (the parity
+//! fixture treats the map as `$VOLATILE:string_map$`, so the parity contract
+//! is unaffected).
 //!
 //! **Payment ordering**: BRC-29 payment verification runs in `lib.rs` BEFORE
 //! this handler. By the time we're here, the client has paid (or this is a
@@ -19,15 +21,20 @@
 //! the TS payment middleware's `if (!fileSize || !retentionPeriod) return 0`
 //! short-circuit in `src/index.ts:105–114`).
 //!
-//! Consequence: the 400 responses below can still fire *after* a successful
-//! payment if the request body was valid-enough to price but not valid-enough
-//! to honor (e.g. `fileSize > 11 GB`). This matches the TS handler exactly
-//! (`src/routes/upload.ts:40–69`).
+//! A body [`pricing_inputs`] does not price (a size that is not a whole
+//! number, a retention under `MIN_HOSTING_MINUTES` or over
+//! [`MAX_RETENTION_MINUTES`], a size over [`MAX_UPLOAD_BYTES`]) and an object
+//! identifier that could not be drawn ([`new_object_identifier`]) are priced
+//! at 0 by `lib.rs`, a free pass, and the handler answers each with its 400 or
+//! 500. What the route needs from the deployment is checked before the price
+//! ([`crate::ready`]).
 
 use crate::error::{
     ERR_INTERNAL_UPLOAD, ERR_INVALID_RETENTION_PERIOD, ERR_INVALID_SIZE, ERR_MISSING_IDENTITY_KEY,
     ERR_NO_RETENTION_PERIOD,
 };
+use crate::ready;
+use crate::routes::quote::MAX_RETENTION_MINUTES;
 use crate::storage::presign::{format_amz_date, presign_put, PresignParams};
 use crate::types::{ErrorBody, UploadRequest, UploadResponse};
 use bsv_rs::primitives::encoding::to_base58;
@@ -35,12 +42,19 @@ use getrandom::getrandom;
 use serde_json::{json, Value};
 use worker::Env;
 
-/// TS `src/routes/upload.ts:63` — explicit upper bound beyond what `/quote` enforces.
-pub(crate) const MAX_UPLOAD_BYTES: f64 = 11_000_000_000.0;
+/// The largest file one PUT stores: R2's single-part limit, 5 MiB less than
+/// 5 GiB (<https://developers.cloudflare.com/r2/platform/limits/>). `/quote`
+/// answers the same bound.
+pub(crate) const MAX_UPLOAD_BYTES: f64 = 5_363_466_240.0;
+
+/// The refusal of a larger file, on `/quote` and `/upload`.
+pub(crate) fn too_large() -> String {
+    format!("Max supported file size is {MAX_UPLOAD_BYTES} bytes.")
+}
 
 /// GCS presigned URL validity in TS (`getUploadURL.ts:59`: `Date.now() + 604000 * 1000`).
 /// Preserved verbatim — note this is 604000 seconds, NOT the full 604800 (7d) S3 max.
-const UPLOAD_URL_EXPIRES_SECONDS: u64 = 604_000;
+pub(crate) const UPLOAD_URL_EXPIRES_SECONDS: u64 = 604_000;
 
 /// Custom-time buffer past expiry, `getUploadURL.ts:52`. `pub(crate)`: the
 /// queue consumer's dup-advert guard tolerates it when comparing on-chain
@@ -58,10 +72,14 @@ pub(crate) const CUSTOM_TIME_BUFFER_SECONDS: u64 = 300;
 /// identifier, the size and the minutes signed into the presigned PUT, and
 /// the expiry the advert carries (the PUT's expiry and the custom-time
 /// buffer).
+///
+/// `object_identifier` is the identifier `lib.rs` drew before the price
+/// ([`new_object_identifier`]); `None` when it could not be drawn.
 pub async fn handle_granting(
     body: &[u8],
     identity_key: &str,
     amount: u64,
+    object_identifier: Option<String>,
     env: &Env,
 ) -> ((Value, u16), Option<crate::claims::Granted>) {
     let answer = |a: (Value, u16)| (a, None);
@@ -109,17 +127,7 @@ pub async fn handle_granting(
         }
     };
 
-    // TS: `Number(MIN_HOSTING_MINUTES) || 0`.
-    let min_hosting_minutes_raw = env
-        .var("MIN_HOSTING_MINUTES")
-        .ok()
-        .map(|v| v.to_string())
-        .unwrap_or_default();
-    let min_hosting_minutes: f64 = min_hosting_minutes_raw
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0);
+    let min_hosting_minutes = min_hosting_minutes(env);
 
     if retention_period < min_hosting_minutes {
         return answer(error(
@@ -129,23 +137,26 @@ pub async fn handle_granting(
         ));
     }
 
-    // TS: explicit 11 GB ceiling unique to `/upload` (§2 validation).
-    if file_size > MAX_UPLOAD_BYTES {
+    // The longest term `/quote` prices.
+    if retention_period > MAX_RETENTION_MINUTES {
         return answer(error(
-            ERR_INVALID_SIZE,
-            "Max supported file size is 11000000000 bytes.",
+            ERR_INVALID_RETENTION_PERIOD,
+            format!("The retention period must be <= {MAX_RETENTION_MINUTES} minutes"),
             400,
         ));
     }
 
+    // The largest file one PUT stores.
+    if file_size > MAX_UPLOAD_BYTES {
+        return answer(error(ERR_INVALID_SIZE, too_large(), 400));
+    }
+
     // ── Generate object identifier + expiry ──────────────────────────────────
 
-    // TS: `Utils.toBase58(Array.from(crypto.randomBytes(16)))`.
-    let mut obj_bytes = [0u8; 16];
-    if getrandom(&mut obj_bytes).is_err() {
+    // Drawn before the price (`new_object_identifier`).
+    let Some(object_identifier) = object_identifier else {
         return answer(internal_error());
-    }
-    let object_identifier = to_base58(&obj_bytes);
+    };
 
     // TS: `(retentionPeriod * 60) + Math.round(Date.now() / 1000)`.
     //
@@ -156,7 +167,7 @@ pub async fn handle_granting(
 
     // ── Generate presigned URL ───────────────────────────────────────────────
 
-    // `file_size` is a validated positive integer ≤ 11e9, so the cast is
+    // `file_size` is a validated positive integer of at most ten digits, so the cast is
     // lossless. Signing it into the PUT binds the paid-for size (#43).
     let (upload_url, required_headers) = match build_presigned_upload(
         env,
@@ -200,6 +211,40 @@ fn error(code: &'static str, description: impl Into<String>, status: u16) -> (Va
     (json!(ErrorBody::new(code, description.into())), status)
 }
 
+/// A new object identifier, drawn before the price so that a failure to
+/// draw one is answered on a free pass. TS:
+/// `Utils.toBase58(Array.from(crypto.randomBytes(16)))`.
+#[must_use]
+pub fn new_object_identifier() -> Option<String> {
+    let mut obj_bytes = [0u8; 16];
+    getrandom(&mut obj_bytes).ok()?;
+    Some(to_base58(&obj_bytes))
+}
+
+/// `MIN_HOSTING_MINUTES`, read as TS reads it: `Number(MIN_HOSTING_MINUTES) || 0`.
+#[must_use]
+pub fn min_hosting_minutes(env: &Env) -> f64 {
+    ready::var(env, "MIN_HOSTING_MINUTES")
+        .unwrap_or_default()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
+/// The R2 settings of the presigned PUT: the access key id, its secret,
+/// the S3-API host, and the bucket.
+fn r2_settings(env: &Env) -> Option<(String, String, String, String)> {
+    // R2 credentials — set via `wrangler secret put`.
+    let access_key_id = ready::secret(env, "R2_ACCESS_KEY_ID")?;
+    let secret_access_key = ready::secret(env, "R2_SECRET_ACCESS_KEY")?;
+    // R2 S3-API endpoint host: `<account_id>.r2.cloudflarestorage.com`. Stored
+    // as a Worker var so we don't bake the account id into code.
+    let r2_host = ready::var(env, "R2_S3_ENDPOINT_HOST")?;
+    let bucket = ready::var(env, "R2_BUCKET")?;
+    Some((access_key_id, secret_access_key, r2_host, bucket))
+}
+
 fn internal_error() -> (Value, u16) {
     error(
         ERR_INTERNAL_UPLOAD,
@@ -212,18 +257,20 @@ fn internal_error() -> (Value, u16) {
 /// be echoed (or, for `content-length`, matched) by the client's PUT.
 ///
 /// The two `x-amz-meta-*` headers mirror the TS reference's GCS extension
-/// headers (`getUploadURL.ts:59–66`). `content-length` is a **deliberate
-/// hardening deviation** from the TS reference (the-composer #43): the TS
-/// presign signs nothing about body size, so a client could quote+pay for
-/// `fileSize=1` and PUT up to 11 GB at the owner's expense. Signing the
-/// exact paid-for byte count makes R2 itself refuse any PUT whose
-/// `Content-Length` differs — SigV4 verifies every header listed in
+/// headers (`getUploadURL.ts:59–66`). `content-length` is signed beside
+/// them (the-composer #43): the PUT is signed for the size paid for, and R2
+/// takes a PUT of exactly that `Content-Length` — SigV4 verifies every header listed in
 /// `X-Amz-SignedHeaders` against the actual request (AWS SigV4 query-auth
 /// spec; Cloudflare's R2 presigned-URL docs document exactly this pattern
 /// for constraining upload size). HTTP clients set `Content-Length` from
 /// the real body, so an honest upload of exactly `fileSize` bytes needs no
 /// extra work, while a mismatched body fails at R2 with 403 — before any
 /// storage or advertisement cost exists.
+///
+/// `if-none-match: *` is R2's create-only condition on `PutObject`
+/// (<https://developers.cloudflare.com/r2/api/s3/conditional-operations/>):
+/// the PUT stores the file when none is there, and is answered 412 otherwise.
+/// Signed, it cannot be left out.
 ///
 /// Pure so the binding is unit-testable.
 fn required_put_headers(
@@ -241,6 +288,7 @@ fn required_put_headers(
             custom_time.to_string(),
         ),
         ("content-length".to_string(), file_size.to_string()),
+        ("if-none-match".to_string(), "*".to_string()),
     ]
 }
 
@@ -253,16 +301,7 @@ fn build_presigned_upload(
     expiry_time: u64,
     file_size: u64,
 ) -> Result<(String, serde_json::Map<String, Value>), ()> {
-    // R2 credentials — set via `wrangler secret put`.
-    let access_key_id = env.secret("R2_ACCESS_KEY_ID").map_err(|_| ())?.to_string();
-    let secret_access_key = env
-        .secret("R2_SECRET_ACCESS_KEY")
-        .map_err(|_| ())?
-        .to_string();
-    // R2 S3-API endpoint host: `<account_id>.r2.cloudflarestorage.com`. Stored
-    // as a Worker var so we don't bake the account id into code.
-    let r2_host = env.var("R2_S3_ENDPOINT_HOST").map_err(|_| ())?.to_string();
-    let bucket = env.var("R2_BUCKET").map_err(|_| ())?.to_string();
+    let (access_key_id, secret_access_key, r2_host, bucket) = r2_settings(env).ok_or(())?;
 
     let key = format!("cdn/{object_identifier}");
 
@@ -274,7 +313,8 @@ fn build_presigned_upload(
     // Backend-mapped from TS GCS names:
     //   x-goog-meta-uploaderidentitykey → x-amz-meta-uploaderidentitykey
     //   x-goog-custom-time              → x-amz-meta-custom-time
-    // plus the size-binding `content-length` (see `required_put_headers`).
+    // plus the size-binding `content-length` and the create-only
+    // `if-none-match` (see `required_put_headers`).
     // See PROTOCOL.md §C and the ambiguity note in `storage/mod.rs`.
     let signed_headers = required_put_headers(identity_key, &custom_time, file_size);
 
@@ -346,10 +386,43 @@ pub fn parse_pricing_inputs(body: &[u8]) -> Option<(f64, f64)> {
     Some((fs, rp))
 }
 
+/// The pricing inputs of a body the handler serves: [`parse_pricing_inputs`],
+/// and the handler's checks that need nothing but the body and
+/// `MIN_HOSTING_MINUTES` (`min_hosting_minutes`): a size that is a whole
+/// number, a retention from the minimum to [`MAX_RETENTION_MINUTES`], a size
+/// not over [`MAX_UPLOAD_BYTES`]. `None` = price 0, a free pass, and the handler's
+/// own 400.
+#[must_use]
+pub fn pricing_inputs(body: &[u8], min_hosting_minutes: f64) -> Option<(f64, f64)> {
+    let (fs, rp) = parse_pricing_inputs(body)?;
+    if fs.fract() != 0.0
+        || rp < min_hosting_minutes
+        || rp > MAX_RETENTION_MINUTES
+        || fs > MAX_UPLOAD_BYTES
+    {
+        return None;
+    }
+    Some((fs, rp))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// A term over the longest `/quote` prices is not priced: its expiry is
+    /// always one the object's custom time can carry.
+    #[test]
+    fn a_term_over_the_longest_quoted_is_a_free_400() {
+        let body = |minutes: f64| {
+            serde_json::to_vec(&json!({ "fileSize": 1, "retentionPeriod": minutes })).unwrap()
+        };
+        let most = MAX_RETENTION_MINUTES;
+        assert!(pricing_inputs(&body(most), 15.0).is_some());
+        for over in [most + 1.0, 4_300_000_000.0, 1e300] {
+            assert_eq!(pricing_inputs(&body(over), 15.0), None, "{over}");
+        }
+    }
 
     #[test]
     fn parse_pricing_inputs_happy_path() {
@@ -404,7 +477,8 @@ mod tests {
     #[test]
     fn required_put_headers_bind_the_exact_content_length() {
         let headers = required_put_headers("02abc", "2025-05-10T12:00:00.000Z", 1_048_576);
-        assert_eq!(headers.len(), 3);
+        assert_eq!(headers.len(), 4);
+        assert_eq!(headers[3], ("if-none-match".to_string(), "*".to_string()));
         assert_eq!(
             headers[0],
             (
@@ -427,9 +501,7 @@ mod tests {
 
     #[test]
     fn required_put_headers_one_byte_quote_binds_one_byte() {
-        // The audit's abuse case: quote fileSize=1 (1000-sat floor), then
-        // PUT gigabytes. With content-length signed, the presigned URL only
-        // admits a body of exactly 1 byte.
+        // A quote of one byte signs a content length of one byte.
         let headers = required_put_headers("02abc", "t", 1);
         assert!(headers.contains(&("content-length".to_string(), "1".to_string())));
     }
@@ -453,5 +525,69 @@ mod tests {
             iso8601_millis(1_746_880_496_000),
             "2025-05-10T12:34:56.000Z"
         );
+    }
+
+    // ── /upload's checks are free ───────────────────────────────────────
+
+    #[test]
+    fn a_body_the_upload_refuses_is_not_priced() {
+        // A size that is not a whole number, a retention under the minimum,
+        // a size over R2's single-part limit: no price (a free pass, and the
+        // handler's 400).
+        assert_eq!(
+            pricing_inputs(br#"{"fileSize":1.5,"retentionPeriod":1440}"#, 0.0),
+            None
+        );
+        assert_eq!(
+            pricing_inputs(br#"{"fileSize":100,"retentionPeriod":59}"#, 60.0),
+            None
+        );
+        assert_eq!(
+            pricing_inputs(br#"{"fileSize":5363466241,"retentionPeriod":1440}"#, 0.0),
+            None
+        );
+        // At the bounds, and within them: priced.
+        assert_eq!(
+            pricing_inputs(br#"{"fileSize":5363466240,"retentionPeriod":60}"#, 60.0),
+            Some((5_363_466_240.0, 60.0))
+        );
+        assert_eq!(
+            pricing_inputs(br#"{"fileSize":100,"retentionPeriod":1440}"#, 0.0),
+            Some((100.0, 1440.0))
+        );
+        // These bodies are not priced either.
+        for body in [
+            &br#"{}"#[..],
+            br#"{"fileSize":0,"retentionPeriod":1}"#,
+            br#"{"fileSize":1,"retentionPeriod":0}"#,
+            b"not json",
+        ] {
+            assert_eq!(pricing_inputs(body, 0.0), None);
+        }
+    }
+
+    /// The object's identifier is drawn before the price; the handler answers
+    /// a failure on a free pass.
+    #[test]
+    fn the_identifier_comes_before_the_price() {
+        let lib = include_str!("../lib.rs");
+        let route = &lib[lib
+            .find("if method == Method::Post && path == \"/upload\" {")
+            .unwrap()..];
+        let route = &route[..route.find("\n    }\n").unwrap()];
+        let drawn = route
+            .find("routes::upload::new_object_identifier()")
+            .unwrap();
+        let priced = route.find("compute_price_from_env(").unwrap();
+        assert!(drawn < priced, "{route}");
+        assert!(route.contains("routes::upload::pricing_inputs("));
+        assert!(route.contains("PaidRoute::Upload(object_identifier)"));
+        let src = include_str!("upload.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let handler = &code[code.find("pub async fn handle_granting(").unwrap()..];
+        let handler = &handler[..handler.find("\n}\n").unwrap()];
+        assert!(handler.contains("let Some(object_identifier) = object_identifier else {"));
+        let presign = &code[code.find("fn build_presigned_upload(").unwrap()..];
+        assert!(presign[..presign.find("\n}\n").unwrap()].contains("r2_settings(env).ok_or(())?"));
     }
 }

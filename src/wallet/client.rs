@@ -37,6 +37,7 @@ use serde_json::{json, Value};
 use worker::Env;
 
 use crate::error::{ERR_BEEF_PARSE, ERR_WALLET_AUTH_FAILED, ERR_WALLET_UNAVAILABLE};
+use crate::ready;
 use crate::wallet::types::{
     AbortActionRequest, AbortActionResult, CreateActionRequest, CreateActionResult,
     FindProvenTxReqsRequest, ListOutputsRequest, ListOutputsResult, ProcessActionRequest,
@@ -49,6 +50,16 @@ pub const WALLET_STORAGE_URL_VAR: &str = "WALLET_STORAGE_URL";
 
 /// Production default. Mirrors the value checked in to `wrangler.toml`.
 pub const DEFAULT_WALLET_STORAGE_URL: &str = "https://wallet-infra.x402agency.com";
+
+/// The wallet storage server every call of this Worker goes to, the paid
+/// routes' payments among them: `WALLET_STORAGE_URL`, or
+/// [`DEFAULT_WALLET_STORAGE_URL`] when it is not set (the paid routes answer
+/// their free 503 then, `ready`).
+#[must_use]
+pub fn storage_url(env: &Env) -> String {
+    ready::var(env, WALLET_STORAGE_URL_VAR)
+        .unwrap_or_else(|| DEFAULT_WALLET_STORAGE_URL.to_string())
+}
 
 /// Admin wallet client.
 ///
@@ -87,21 +98,13 @@ impl<'a> Wallet<'a> {
     /// hex is not a valid secp256k1 scalar. The caller should map this to
     /// HTTP 500.
     pub fn from_env(env: &'a Env) -> Result<Self, &'static str> {
-        let secret = env
-            .secret("ADMIN_WALLET_PRIVATE_KEY")
-            .map_err(|_| ERR_WALLET_UNAVAILABLE)?
-            .to_string();
+        let secret =
+            ready::secret(env, "ADMIN_WALLET_PRIVATE_KEY").ok_or(ERR_WALLET_UNAVAILABLE)?;
         let private_key = PrivateKey::from_hex(&secret).map_err(|_| ERR_WALLET_UNAVAILABLE)?;
-
-        let endpoint_url = env
-            .var(WALLET_STORAGE_URL_VAR)
-            .ok()
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| DEFAULT_WALLET_STORAGE_URL.to_string());
 
         Ok(Self {
             private_key,
-            endpoint_url,
+            endpoint_url: storage_url(env),
             _phantom: core::marker::PhantomData,
         })
     }

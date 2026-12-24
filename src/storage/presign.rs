@@ -488,7 +488,7 @@ mod tests {
             let at = url.find("X-Amz-Signature=").expect("signature present");
             url[at..].to_string()
         };
-        assert_ne!(sig_for("1"), sig_for("11000000000"));
+        assert_ne!(sig_for("1"), sig_for("5363466240"));
     }
 
     #[test]
