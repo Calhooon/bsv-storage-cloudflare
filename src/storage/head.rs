@@ -22,6 +22,8 @@
 use std::collections::HashMap;
 use worker::Env;
 
+use crate::renewal::Identity;
+
 /// Metadata extracted from an R2 HEAD, shaped for the `/find` handler.
 ///
 /// Owned `String`s so the caller can move them into a response body without
@@ -32,6 +34,11 @@ pub struct ObjectHead {
     pub key: String,
     /// Size in bytes.
     pub size: u64,
+    /// Its ETag and version: which upload of the key it is.
+    pub etag: String,
+    pub version: String,
+    /// When the object was stored, in Unix seconds.
+    pub uploaded: i64,
     /// Content-Type, from HTTP metadata. Empty string when R2 has no
     /// `Content-Type` set (matches TS's `contentType = ''` fallback in
     /// `getMetadata.ts:70`).
@@ -41,6 +48,18 @@ pub struct ObjectHead {
     /// future queue-consumer work (task 9) can reuse the same helper.
     #[allow(dead_code)]
     pub custom_metadata: HashMap<String, String>,
+}
+
+impl ObjectHead {
+    /// The object's identity as the bucket reports it; its bytes not hashed.
+    #[must_use]
+    pub fn identity(&self) -> Identity {
+        Identity {
+            etag: self.etag.clone(),
+            version: self.version.clone(),
+            uhrp_url: None,
+        }
+    }
 }
 
 /// Run a HEAD on the `UHRP_FILES` binding.
@@ -77,6 +96,9 @@ pub async fn head_object(
     Ok(Some(ObjectHead {
         key: obj.key(),
         size: obj.size(),
+        etag: obj.etag(),
+        version: obj.version(),
+        uploaded: (obj.uploaded().as_millis() / 1000) as i64,
         content_type,
         custom_metadata,
     }))

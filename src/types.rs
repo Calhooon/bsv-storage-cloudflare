@@ -44,8 +44,7 @@ pub struct QuoteResponse {
 /// Request body for `POST /upload` (PROTOCOL.md §2).
 ///
 /// Same shape as `QuoteRequest`. Kept as its own type so route-specific
-/// validation (§2's 11 GB `ERR_INVALID_SIZE` ceiling vs. §1's 130-year
-/// retention ceiling) doesn't cross-contaminate.
+/// validation (its error codes and their order) doesn't cross-contaminate.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadRequest {
@@ -160,8 +159,9 @@ pub struct RenewRequest {
 
 /// Success response for `POST /renew` (PROTOCOL.md §5). The reference's
 /// four fields in its order (`status, prevExpiryTime, newExpiryTime,
-/// amount`), then `overlayAdmitted`: whether the overlay admitted the
-/// renewed advert when the Worker submitted it.
+/// amount`), then the overlay's admission of the renewed advert:
+/// `overlayAdmitted` (true when admitted, false when refused, absent while
+/// pending) and `overlayAdmission` (`admitted`, `pending` or `refused`).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenewResponse {
@@ -169,7 +169,9 @@ pub struct RenewResponse {
     pub prev_expiry_time: u64,
     pub new_expiry_time: u64,
     pub amount: u64,
-    pub overlay_admitted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlay_admitted: Option<bool>,
+    pub overlay_admission: &'static str,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -195,11 +197,15 @@ pub struct AdvertiseRequest {
     pub expiry_time: Option<f64>,
 }
 
-/// Success response for `POST /advertise` (PROTOCOL.md §6). TS returns a bare
-/// `{status: 'success'}`; we match that exactly (`src/routes/advertise.ts:60`).
+/// Success response for `POST /advertise` (PROTOCOL.md §6). TS returns
+/// `{status: 'success'}` (`src/routes/advertise.ts:60`); this Worker adds
+/// `overlayAdmission`, the overlay's admission of the sent advert
+/// (`admitted`, `pending` or `refused`).
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AdvertiseResponse {
     pub status: &'static str,
+    pub overlay_admission: &'static str,
 }
 
 // ────────────────────────────────────────────────────────────────────────────

@@ -60,6 +60,8 @@ pub async fn handle(url: &Url, body: &[u8], identity_key: &str, env: &Env) -> (V
             400,
         );
     };
+    // The URL in its canonical form: with or without its scheme.
+    let uhrp_url = tag_url(&uhrp_url);
 
     // Body is optional; defaults match TS `getMetadata.ts:33–34`.
     let pagination: PaginationBody = serde_json::from_slice(body).unwrap_or_default();
@@ -173,6 +175,13 @@ fn extract_uhrp_url_query(url: &Url) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The URL `/find` looks the advert up by: a UHRP URL with or without its
+/// `uhrp://` scheme, in the canonical form adverts are tagged with
+/// (`advertise::canonical_uhrp_url`); any other string as it is given.
+fn tag_url(query: &str) -> String {
+    crate::routes::advertise::canonical_uhrp_url(query).unwrap_or_else(|| query.to_string())
+}
+
 /// Validate a UHRP URL's surface shape. PROTOCOL.md §A defers the exact hash
 /// algorithm to `@bsv/sdk::StorageUtils`; we perform a cheap syntactic check
 /// only. TS doesn't validate here either — it hands the string to
@@ -219,6 +228,16 @@ mod tests {
     use super::*;
 
     // ── UHRP URL shape validation ──────────────────────────────────────────
+
+    #[test]
+    fn find_reads_a_uhrp_url_with_or_without_its_scheme() {
+        let bare = crate::uhrp::hash::derive_uhrp_url(b"found");
+        let canonical = format!("uhrp://{bare}");
+        assert_eq!(tag_url(&bare), canonical);
+        assert_eq!(tag_url(&canonical), canonical);
+        // A string that is no UHRP URL is looked up as it is.
+        assert_eq!(tag_url("uhrp://nothing"), "uhrp://nothing");
+    }
 
     #[test]
     fn is_valid_uhrp_url_accepts_well_formed() {

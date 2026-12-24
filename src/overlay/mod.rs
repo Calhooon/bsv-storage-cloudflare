@@ -11,20 +11,19 @@
 //! correct for the SHIP *peer fan-out* case the Engine uses it for — a 2xx
 //! from a peer means "accepted, your problem if you admit nothing".
 //!
-//! Our `/advertise` and `/renew` routes use the submit as a *primary*
-//! admission signal: if `tm_uhrp` returns an empty `outputsToAdmit`, the
-//! advertisement was silently dropped and the client must learn about it.
-//! `rust-overlay`'s own `/submit` handler returns HTTP 200 with an empty
-//! Steak in that exact case and only logs a WARNING
-//! (`rust-overlay/crates/overlay-cloudflare/src/routes.rs:309–314`). Losing
-//! that check would be silent data loss — the exact failure mode the task
-//! brief flags as non-negotiable.
+//! Our `/advertise` and `/renew` routes read the submit's answer as the
+//! admission of the advert's output ([`read_admission`]): admitted,
+//! refused, or pending. An admission that does not name the advert's
+//! output is followed by one lookup of the advert's outpoint at the same
+//! overlay ([`admit_uhrp_advert`]), which settles it admitted or leaves it
+//! pending.
 //!
 //! So we POST the same way WorkerBroadcaster does (content-type +
-//! `X-Topics` header + Uint8Array body), but also parse the Steak body and
-//! treat an empty admission for our primary topic as a rejection. The
-//! wire-level shape of the request is identical to `WorkerBroadcaster` —
-//! same bytes on the wire, same `/submit` path suffix, same header names.
+//! `X-Topics` header + Uint8Array body), and also parse the Steak body. The
+//! wire-level shape of the request is `WorkerBroadcaster`'s — same bytes on
+//! the wire, same `/submit` path suffix, same header names — with one more
+//! header on a submit to this storage's overlay: `x-submit-mode:
+//! broadcast-gated` ([`SUBMIT_MODE_HEADER`]).
 
 #![allow(dead_code)] // Some helpers are consumed only by /advertise or /renew.
 
@@ -43,7 +42,7 @@ pub const TM_UHRP_TOPIC: &str = "tm_uhrp";
 pub const OVERLAY_SUBMIT_URL_VAR: &str = "OVERLAY_SUBMIT_URL";
 
 /// Production default. Host only; the trailing `/submit` is added by
-/// [`submit_uhrp_advert`]. Points at the user's deployed rust-overlay so
+/// [`submit_answer`]. Points at the user's deployed rust-overlay so
 /// the port is self-hosted end-to-end by default.
 pub const DEFAULT_OVERLAY_URL: &str = "https://your-worker.your-account.workers.dev";
 
@@ -87,48 +86,36 @@ impl SubmitError {
 /// [`DEFAULT_OVERLAY_URL`]. Extracted for testability.
 #[must_use]
 pub fn overlay_url_from_env(env: &worker::Env) -> String {
-    env.var(OVERLAY_SUBMIT_URL_VAR)
-        .ok()
-        .map(|v| v.to_string())
+    crate::ready::var(env, OVERLAY_SUBMIT_URL_VAR)
         .unwrap_or_else(|| DEFAULT_OVERLAY_URL.to_string())
 }
 
-/// Submit a `tm_uhrp` advertisement to the overlay. Accepts a raw signed
-/// transaction (BEEF or raw tx bytes — whatever our signer produces, the
-/// overlay's `/submit` resolves missing inputs itself) and returns `Ok(())`
-/// only if the topic manager admitted at least one output.
-///
-/// `overlay_host` is the host-only URL (e.g.
-/// `https://your-worker.your-account.workers.dev`); `/submit` is appended by
-/// this function, matching [`overlay_cloudflare::broadcaster::WorkerBroadcaster`].
-///
-/// After the primary submission succeeds, also fans out the same BEEF to any
-/// mainnet peers discovered via SLAP-tracker `ls_ship` queries (matching the
-/// TS `new SHIPBroadcaster(['tm_uhrp']).broadcast(tx)` behavior). Fan-out is
-/// best-effort — every peer failure is logged but does NOT fail the overall
-/// submit, because the primary admission signal has already been obtained.
-pub async fn submit_uhrp_advert(
-    env: &worker::Env,
-    overlay_host: &str,
-    raw_tx: &[u8],
-) -> Result<(), SubmitError> {
-    // `TaggedBEEF::new` leaves `off_chain_values = None`, which is the
-    // right default for UHRP adverts — the advertisement itself has no
-    // off-chain payload, only the on-chain PushDrop fields.
-    let tagged = TaggedBEEF::new(raw_tx.to_vec(), vec![TM_UHRP_TOPIC.to_string()]);
-    submit_tagged(env, overlay_host, &tagged).await?;
-
-    // Mainnet propagation fan-out. Runs only after primary submission
-    // succeeds. Errors are swallowed per-peer — we already have primary
-    // admission. See `fan_out_to_mainnet_peers` doc for the full mechanism.
-    fan_out_to_mainnet_peers(overlay_host, &tagged).await;
-
-    Ok(())
-}
-
-/// The longest the paid `/renew` and the pass wait for the overlay's answer
-/// to one submit, in milliseconds. Past it the submit is a fault.
+/// The longest the queue and the pass wait for the overlay's answer to one
+/// submit and its one lookup, and for the fan-out after an admission, in
+/// milliseconds. Past it the admission is pending.
 pub const ADMISSION_DEADLINE_MS: u64 = 10_000;
+
+/// The longest a request waits for the overlay (the paid `/renew` and
+/// `/advertise`): its answer to the submit and, after an empty admission,
+/// its one lookup, together, in milliseconds. Past it the admission is
+/// pending, and the queue and the pass carry it on; the fan-out to mainnet
+/// peers is the queue's, never the request's.
+pub const ROUTE_ADMISSION_DEADLINE_MS: u64 = 3_000;
+
+/// The header in which the deployment's overlay names the topics of a
+/// transaction it had applied before. It is logged as a hint; the lookup
+/// decides.
+pub const APPLIED_BEFORE_HEADER: &str = "X-Overlay-Applied-Before";
+
+/// The request header that names the mode of a submit, and the mode every
+/// submit of this storage to its overlay names, beside the topics' header
+/// ([`submit_answer`]). The lookup and the fan-out's posts to other hosts
+/// carry no mode.
+pub const SUBMIT_MODE_HEADER: &str = "x-submit-mode";
+pub const SUBMIT_MODE: &str = "broadcast-gated";
+
+/// The lookup service that holds `tm_uhrp` adverts.
+const UHRP_LOOKUP_SERVICE: &str = "ls_uhrp";
 
 /// The output of a renewing transaction that carries the renewed advert:
 /// `/renew`'s `createAction` names one output, the advert, with
@@ -209,35 +196,144 @@ pub enum SubmitAnswer {
     Http { status: u16, body: String },
 }
 
-/// Submit a renewed `tm_uhrp` advertisement to the overlay and read its
-/// answer ([`read_admission`]) for the advert's output
-/// [`RENEWED_ADVERT_VOUT`]. After an admission the mainnet fan-out runs as
-/// [`submit_uhrp_advert`]'s does, under the same deadline, and its outcome
-/// is only logged.
+/// Submit a `tm_uhrp` advertisement, the transaction `txid`, to the overlay
+/// and read its answer for the advert's output [`RENEWED_ADVERT_VOUT`]
+/// ([`read_admission`]); after an empty admission, one lookup settles it
+/// ([`submit_and_settle`]). The submit and its lookup share `deadline_ms`;
+/// past it the admission is pending ("no answer within the deadline").
+/// When `fan_out` is asked for, the mainnet fan-out runs after an admission
+/// under the same deadline, and its outcome is only logged; a request asks
+/// for none and leaves it to the queue ([`fan_out_advert`]).
 pub async fn admit_uhrp_advert(
     env: &worker::Env,
     overlay_host: &str,
     beef: &[u8],
+    txid: &str,
     deadline_ms: u64,
+    fan_out: bool,
 ) -> Admission {
     let tagged = TaggedBEEF::new(beef.to_vec(), vec![TM_UHRP_TOPIC.to_string()]);
-    let answer = match within(submit_answer(env, overlay_host, &tagged), deadline_ms).await {
-        None => SubmitAnswer::Deadline,
-        Some(Ok((status, body))) => SubmitAnswer::Http { status, body },
-        Some(Err(SubmitError::Transport(why) | SubmitError::Serialize(why))) => {
-            SubmitAnswer::NoAnswer(why)
-        }
-        Some(Err(e)) => SubmitAnswer::NoAnswer(format!("{e:?}")),
-    };
-    let admission = read_admission(&answer, TM_UHRP_TOPIC, RENEWED_ADVERT_VOUT);
-    if admission == Admission::Admitted
-        && within(fan_out_to_mainnet_peers(overlay_host, &tagged), deadline_ms)
-            .await
-            .is_none()
+    let admission = within(
+        submit_and_settle(env, overlay_host, &tagged, txid, RENEWED_ADVERT_VOUT),
+        deadline_ms,
+    )
+    .await
+    .unwrap_or_else(|| read_admission(&SubmitAnswer::Deadline, TM_UHRP_TOPIC, RENEWED_ADVERT_VOUT));
+    if fan_out && admission == Admission::Admitted {
+        fan_out_tagged(overlay_host, &tagged, deadline_ms).await;
+    }
+    admission
+}
+
+/// The mainnet fan-out of an advert the overlay admitted, run by the queue
+/// under `deadline_ms` for an advert admitted inside a request; its outcome
+/// is only logged.
+pub async fn fan_out_advert(overlay_host: &str, beef: &[u8], deadline_ms: u64) {
+    let tagged = TaggedBEEF::new(beef.to_vec(), vec![TM_UHRP_TOPIC.to_string()]);
+    fan_out_tagged(overlay_host, &tagged, deadline_ms).await;
+}
+
+async fn fan_out_tagged(overlay_host: &str, tagged: &TaggedBEEF, deadline_ms: u64) {
+    if within(fan_out_to_mainnet_peers(overlay_host, tagged), deadline_ms)
+        .await
+        .is_none()
     {
         worker::console_log!("overlay fan-out: not finished within the deadline");
     }
+}
+
+/// One submit of `tagged` and its reading for the advert's output `vout`.
+/// After an empty admission ([`empty_admission`]), one lookup of `txid`'s
+/// output `vout` at the same overlay ([`overlay_holds`]): the output held
+/// as `txid`'s is an admission; anything else leaves the empty admission as
+/// it was read (pending).
+async fn submit_and_settle(
+    env: &worker::Env,
+    overlay_host: &str,
+    tagged: &TaggedBEEF,
+    txid: &str,
+    vout: u32,
+) -> Admission {
+    let answer = match submit_answer(env, overlay_host, tagged).await {
+        Ok((status, body)) => SubmitAnswer::Http { status, body },
+        Err(SubmitError::Transport(why) | SubmitError::Serialize(why)) => {
+            SubmitAnswer::NoAnswer(why)
+        }
+        Err(e) => SubmitAnswer::NoAnswer(format!("{e:?}")),
+    };
+    let admission = read_admission(&answer, TM_UHRP_TOPIC, vout);
+    if empty_admission(&answer, TM_UHRP_TOPIC, vout) {
+        match overlay_holds(env, overlay_host, txid, vout).await {
+            Ok(true) => return Admission::Admitted,
+            Ok(false) => worker::console_log!("overlay lookup: {txid}.{vout} is not held"),
+            Err(e) => worker::console_log!("overlay lookup: {txid}.{vout}: {e}"),
+        }
+    }
     admission
+}
+
+/// Whether `answer` is an empty admission: a 2xx whose body is the
+/// overlay's admission (a STEAK) not naming `vout` for `topic`;
+/// [`admit_uhrp_advert`] follows it with one lookup ([`overlay_holds`]).
+#[must_use]
+pub fn empty_admission(answer: &SubmitAnswer, topic: &str, vout: u32) -> bool {
+    let SubmitAnswer::Http { status, body } = answer else {
+        return false;
+    };
+    (200..300).contains(status)
+        && serde_json::from_str::<Steak>(body).is_ok_and(|steak| {
+            !steak
+                .get(topic)
+                .is_some_and(|a| a.outputs_to_admit.contains(&vout))
+        })
+}
+
+/// The body of the overlay's `/lookup` for `txid`'s output `vout` among the
+/// adverts it holds: `{"service": "ls_uhrp", "query": {"outpoint":
+/// "<txid>.<vout>"}}`.
+#[must_use]
+pub(crate) fn lookup_query(txid: &str, vout: u32) -> String {
+    serde_json::json!({
+        "service": UHRP_LOOKUP_SERVICE,
+        "query": { "outpoint": format!("{txid}.{vout}") }
+    })
+    .to_string()
+}
+
+/// Whether the deployment's overlay holds `txid`'s output `vout`: one POST
+/// of [`lookup_query`] to `{overlay_host}/lookup`, through the binding its
+/// submits use; the answer read up to [`LOOKUP_ANSWER_MAX_BYTES`] and each
+/// output's BEEF parsed up to [`ADVERT_BEEF_MAX_BYTES`] ([`holds_output`]).
+/// An error when no answer was read, or it was not a 2xx.
+async fn overlay_holds(
+    env: &worker::Env,
+    overlay_host: &str,
+    txid: &str,
+    vout: u32,
+) -> Result<bool, String> {
+    let url = format!("{}/lookup", overlay_host.trim_end_matches('/'));
+    let headers = Headers::new();
+    headers
+        .set("Content-Type", "application/json")
+        .map_err(|e| e.to_string())?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(wasm_bindgen::JsValue::from_str(&lookup_query(
+            txid, vout,
+        ))));
+    let request = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
+    let mut response = match env.service(OVERLAY_SERVICE_BINDING) {
+        Ok(fetcher) => fetcher.fetch_request(request).await,
+        Err(_) => Fetch::Request(request).send().await,
+    }
+    .map_err(|e| e.to_string())?;
+    let status = response.status_code();
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+    let body = read_body_bounded(&mut response, LOOKUP_ANSWER_MAX_BYTES).await?;
+    holds_output(&body, txid, vout)
 }
 
 /// Read the overlay's answer to the submit of an advert whose output is
@@ -250,12 +346,13 @@ pub async fn admit_uhrp_advert(
 ///   script interpreter's refusal of a spend ([`SCRIPT_REFUSED_CODE`], or a
 ///   message starting [`SCRIPT_REFUSED_MESSAGE`]); the reason is its message
 ///   (see the list beside [`REFUSAL_STATUS`]);
-/// - **a fault**, every other answer: none, the deadline, a 5xx, every other
-///   4xx whatever its body, a 2xx that is not an admission, and an admission
-///   that does not name `vout`
+/// - **a fault** (pending), every other answer: none, the deadline, a 5xx,
+///   every other 4xx whatever its body, a 2xx that is not an admission, and
+///   an admission that does not name `vout`
 ///   (the reference's engine answers the same empty admission for a
 ///   transaction it admitted nothing of, one it already holds, and a topic
-///   whose check failed: ts-stack `packages/overlays/overlay/src/Engine.ts:349-354`).
+///   whose check failed: ts-stack `packages/overlays/overlay/src/Engine.ts:349-354`;
+///   [`admit_uhrp_advert`] asks the overlay's lookup after it, [`empty_admission`]).
 ///
 /// A fault's text names its kind first.
 #[must_use]
@@ -337,7 +434,9 @@ async fn within<F: std::future::Future>(fut: F, deadline_ms: u64) -> Option<F::O
 /// `overlay_cloudflare::broadcaster::WorkerBroadcaster::broadcast_to_host`):
 ///
 /// - Method: POST to `{overlay_host trim_end_matches '/'}/submit`
-/// - Headers: `Content-Type: application/octet-stream`, `X-Topics: <json array>`
+/// - Headers: `Content-Type: application/octet-stream`, `X-Topics: <json array>`;
+///   and [`SUBMIT_MODE_HEADER`]: [`SUBMIT_MODE`] on a submit to this
+///   storage's overlay ([`submit_answer`])
 /// - Body: BEEF bytes as a typed `Uint8Array` (not UTF-8 string)
 ///
 /// The extra layer on top of `WorkerBroadcaster` is the Steak-body
@@ -347,16 +446,7 @@ async fn within<F: std::future::Future>(fut: F, deadline_ms: u64) -> Option<F::O
 /// bindings use CF's internal RPC rail, not the public HTTPS edge — this
 /// avoids the Worker→Worker `*.workers.dev` restriction that returns CF
 /// error 1042 on direct fetches.
-const OVERLAY_SERVICE_BINDING: &str = "OVERLAY";
-
-async fn submit_tagged(
-    env: &worker::Env,
-    overlay_host: &str,
-    tagged: &TaggedBEEF,
-) -> Result<(), SubmitError> {
-    let (status, body_text) = submit_answer(env, overlay_host, tagged).await?;
-    read_submit(tagged, status, body_text)
-}
+pub(crate) const OVERLAY_SERVICE_BINDING: &str = "OVERLAY";
 
 /// POST a [`TaggedBEEF`] to `{overlay_host}/submit` and return the answer's
 /// status and body; an error only when no answer was read.
@@ -376,6 +466,9 @@ async fn submit_answer(
         .map_err(|e| SubmitError::Transport(e.to_string()))?;
     headers
         .set("X-Topics", &topics_header)
+        .map_err(|e| SubmitError::Transport(e.to_string()))?;
+    headers
+        .set(SUBMIT_MODE_HEADER, SUBMIT_MODE)
         .map_err(|e| SubmitError::Transport(e.to_string()))?;
 
     // `worker::RequestInit::with_body` takes a `JsValue`. Turn the raw tx
@@ -407,42 +500,11 @@ async fn submit_answer(
     };
 
     let status = response.status_code();
+    if let Ok(Some(topics)) = response.headers().get(APPLIED_BEFORE_HEADER) {
+        worker::console_log!("overlay: applied before for {topics} (a hint; the lookup decides)");
+    }
     let body_text = response.text().await.unwrap_or_default();
     Ok((status, body_text))
-}
-
-/// `/advertise`'s and the upload queue's reading of a submit's answer.
-fn read_submit(tagged: &TaggedBEEF, status: u16, body_text: String) -> Result<(), SubmitError> {
-    if !(200..300).contains(&status) {
-        return Err(SubmitError::HttpStatus {
-            status,
-            body: body_text,
-        });
-    }
-
-    // Parse the Steak. If the server emits something that doesn't match the
-    // typed shape (forward-compat surface), accept the submission — HTTP
-    // 2xx is the strong signal and empty-admission detection is
-    // best-effort for non-Steak payloads.
-    let primary_topic = tagged
-        .topics
-        .first()
-        .map(String::as_str)
-        .unwrap_or(TM_UHRP_TOPIC);
-    match serde_json::from_str::<Steak>(&body_text) {
-        Ok(steak) => {
-            let admitted = steak
-                .get(primary_topic)
-                .map(|a| !a.outputs_to_admit.is_empty())
-                .unwrap_or(false);
-            if admitted {
-                Ok(())
-            } else {
-                Err(SubmitError::NoOutputsAdmitted(body_text))
-            }
-        }
-        Err(_) => Ok(()),
-    }
 }
 
 // ─── Mainnet SLAP-driven peer fan-out ────────────────────────────────────
@@ -806,20 +868,6 @@ pub(crate) fn advertised_origin(advertised: &str) -> Option<String> {
 /// An output that names no host is skipped and counted; an answer that is
 /// not JSON is an error, and an answer of another type names none.
 pub(crate) fn ship_hosts_from_lookup_answer(body: &[u8], topic: &str) -> Result<ShipHosts, String> {
-    #[derive(serde::Deserialize)]
-    struct LookupOutput {
-        beef: Vec<u8>,
-        #[serde(rename = "outputIndex")]
-        output_index: u32,
-    }
-    #[derive(serde::Deserialize)]
-    struct LookupAnswer {
-        #[serde(rename = "type")]
-        answer_type: String,
-        #[serde(default)]
-        outputs: Vec<LookupOutput>,
-    }
-
     let answer: LookupAnswer = serde_json::from_slice(body).map_err(|e| format!("parse: {}", e))?;
     let mut found = ShipHosts::default();
     if answer.answer_type != "output-list" {
@@ -836,6 +884,51 @@ pub(crate) fn ship_hosts_from_lookup_answer(body: &[u8], topic: &str) -> Result<
         }
     }
     Ok(found)
+}
+
+/// One output of a lookup answer.
+#[derive(serde::Deserialize)]
+struct LookupOutput {
+    beef: Vec<u8>,
+    #[serde(rename = "outputIndex")]
+    output_index: u32,
+}
+
+/// A lookup answer: `{"type": "output-list", "outputs": [...]}`.
+#[derive(serde::Deserialize)]
+struct LookupAnswer {
+    #[serde(rename = "type")]
+    answer_type: String,
+    #[serde(default)]
+    outputs: Vec<LookupOutput>,
+}
+
+/// Whether a lookup answer holds `txid`'s output `vout`: an output at index
+/// `vout` whose BEEF's subject is `txid` (read without linking its
+/// ancestry, `Transaction::from_beef_subject`, from a BEEF of at most
+/// [`ADVERT_BEEF_MAX_BYTES`]; a longer one is not parsed and holds
+/// nothing). An answer that is not JSON is an error, and an answer of
+/// another type holds nothing.
+pub(crate) fn holds_output(body: &[u8], txid: &str, vout: u32) -> Result<bool, String> {
+    let answer: LookupAnswer = serde_json::from_slice(body).map_err(|e| format!("parse: {}", e))?;
+    if answer.answer_type != "output-list" {
+        return Ok(false);
+    }
+    Ok(answer
+        .outputs
+        .iter()
+        .any(|out| out.output_index == vout && subject_txid(&out.beef).as_deref() == Some(txid)))
+}
+
+/// The txid of the subject of a BEEF of at most [`ADVERT_BEEF_MAX_BYTES`];
+/// `None` for a longer one, not parsed, and for one that does not read.
+fn subject_txid(beef_bytes: &[u8]) -> Option<String> {
+    if beef_bytes.len() > ADVERT_BEEF_MAX_BYTES {
+        return None;
+    }
+    bsv_rs::transaction::Transaction::from_beef_subject(beef_bytes, None)
+        .ok()
+        .map(|tx| tx.id())
 }
 
 /// The most peers one advert is posted to (the reference's `SHIPBroadcaster`
@@ -860,7 +953,7 @@ pub(crate) fn fan_out_peers(found: &[String], primary: &str) -> (Vec<String>, us
 }
 
 /// POST a BEEF to a peer's `/submit` endpoint with the standard
-/// SHIP-broadcaster headers. Mirrors `submit_tagged` at the wire level but
+/// SHIP-broadcaster headers. Mirrors `submit_answer` at the wire level but
 /// does NOT parse the Steak body — fan-out targets we don't control may
 /// return arbitrary shapes, and we only care whether they 2xx'd.
 async fn post_beef_to_peer(peer_host: &str, tagged: &TaggedBEEF) -> Result<(), String> {
@@ -1071,27 +1164,6 @@ mod tests {
         }
     }
 
-    /// `/advertise` and the upload queue keep their own reading.
-    #[test]
-    fn the_upload_adverts_reading_is_unchanged() {
-        let tagged = TaggedBEEF::new(vec![1], vec![TM_UHRP_TOPIC.to_string()]);
-        assert!(read_submit(&tagged, 200, "OK".into()).is_ok());
-        assert!(read_submit(
-            &tagged,
-            200,
-            r#"{"tm_uhrp":{"outputsToAdmit":[0],"coinsToRetain":[]}}"#.into()
-        )
-        .is_ok());
-        assert!(matches!(
-            read_submit(&tagged, 200, "{}".into()),
-            Err(SubmitError::NoOutputsAdmitted(_))
-        ));
-        assert!(matches!(
-            read_submit(&tagged, 503, "down".into()),
-            Err(SubmitError::HttpStatus { status: 503, .. })
-        ));
-    }
-
     #[test]
     fn topics_header_matches_ts_ship_broadcaster() {
         // TS: `new SHIPBroadcaster(['tm_uhrp'], ...)` → POSTs with
@@ -1105,7 +1177,7 @@ mod tests {
     #[test]
     fn default_overlay_url_is_host_only() {
         // The URL MUST NOT include a trailing `/submit` — we append it
-        // inside `submit_tagged`, matching WorkerBroadcaster's contract.
+        // inside `submit_answer`, matching WorkerBroadcaster's contract.
         // A `/submit/submit` double-path would silently 404 every advert.
         assert_eq!(
             DEFAULT_OVERLAY_URL,
@@ -1146,7 +1218,7 @@ mod tests {
     fn steak_parses_outputs_to_admit() {
         // Steak is `HashMap<String, AdmittanceInstructions>` per
         // `bsv_rs::overlay::types::Steak`. Lock
-        // the wire-format parity we rely on in submit_tagged.
+        // the wire-format parity we rely on in read_admission.
         let body = r#"{"tm_uhrp":{"outputsToAdmit":[0],"coinsToRetain":[]}}"#;
         let parsed: Steak = serde_json::from_str(body).unwrap();
         let entry = parsed.get("tm_uhrp").unwrap();
@@ -1180,7 +1252,7 @@ mod tests {
         // Behavior lock: the public helper must produce a TaggedBEEF with
         // exactly the UHRP topic, the raw bytes we passed, and no off-chain
         // values. Verifying via `TaggedBEEF::new` (no network) because
-        // `submit_uhrp_advert` itself requires a Fetch runtime.
+        // `admit_uhrp_advert` itself requires a Fetch runtime.
         let tagged = TaggedBEEF::new(
             vec![0xde, 0xad, 0xbe, 0xef],
             vec![TM_UHRP_TOPIC.to_string()],
@@ -1613,5 +1685,280 @@ mod tests {
         assert!(beef.len() < 1024, "{}", beef.len());
         let found = hosts(&answer(&[(beef, 0)]));
         assert_eq!(found.hosts.len(), 1);
+    }
+
+    // ── after an empty admission, one lookup ────────────────────────────
+
+    /// The module's code, without its tests.
+    fn code() -> &'static str {
+        let src = include_str!("mod.rs");
+        &src[..src.find("#[cfg(test)]\nmod tests").unwrap()]
+    }
+
+    /// The body of the function whose head is `head`.
+    fn body_of<'a>(code: &'a str, head: &str) -> &'a str {
+        let body = &code[code.find(head).unwrap()..];
+        &body[..body.find("\n}\n").unwrap()]
+    }
+
+    /// An Atomic BEEF of one output whose subject spends an unproven parent
+    /// (`seed` makes each its own), and the subject's txid.
+    fn subject_beef(seed: &str) -> (Vec<u8>, String) {
+        let parent = raw_tx(&[(&seed.repeat(32), 0)], &[vec![0x51]]);
+        let mut beef = bsv_rs::transaction::Beef::new();
+        let parent_id = beef.merge_raw_tx(parent, None).txid();
+        let subject = raw_tx(&[(parent_id.as_str(), 0)], &[vec![0x51]]);
+        let subject_id = beef.merge_raw_tx(subject, None).txid();
+        (beef.to_binary_atomic(&subject_id).unwrap(), subject_id)
+    }
+
+    #[test]
+    fn an_empty_admission_is_followed_by_the_lookup() {
+        for body in [
+            r#"{"tm_uhrp":{"outputsToAdmit":[],"coinsToRetain":[]}}"#,
+            r#"{"tm_uhrp":{"outputsToAdmit":[1],"coinsToRetain":[]}}"#,
+            r#"{"tm_other":{"outputsToAdmit":[0],"coinsToRetain":[]}}"#,
+            "{}",
+        ] {
+            assert!(
+                empty_admission(&http(200, body), TM_UHRP_TOPIC, RENEWED_ADVERT_VOUT),
+                "{body}"
+            );
+        }
+        // An admission, a refusal, and every answer that is not a 2xx STEAK.
+        for answer in [
+            http(
+                200,
+                r#"{"tm_uhrp":{"outputsToAdmit":[0],"coinsToRetain":[]}}"#,
+            ),
+            http(200, "OK"),
+            http(400, SCRIPT_REFUSED_PLAIN),
+            http(
+                400,
+                r#"{"tm_uhrp":{"outputsToAdmit":[],"coinsToRetain":[]}}"#,
+            ),
+            http(503, "down"),
+            SubmitAnswer::Deadline,
+            SubmitAnswer::NoAnswer("connection reset".into()),
+        ] {
+            assert!(
+                !empty_admission(&answer, TM_UHRP_TOPIC, RENEWED_ADVERT_VOUT),
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_lookup_asks_for_the_renewing_transactions_outpoint() {
+        let txid = "ab".repeat(32);
+        let query: serde_json::Value =
+            serde_json::from_str(&lookup_query(&txid, RENEWED_ADVERT_VOUT)).unwrap();
+        assert_eq!(
+            query,
+            serde_json::json!({"service": "ls_uhrp", "query": {"outpoint": format!("{txid}.0")}})
+        );
+    }
+
+    #[test]
+    fn the_lookup_settles_an_admission_only_for_the_renewing_transactions_output() {
+        let (beef, txid) = subject_beef("44");
+        assert_eq!(
+            holds_output(&answer(&[(beef.clone(), 0)]), &txid, 0),
+            Ok(true)
+        );
+        // Among other outputs.
+        let (other, _) = subject_beef("55");
+        assert_eq!(
+            holds_output(&answer(&[(other.clone(), 0), (beef.clone(), 0)]), &txid, 0),
+            Ok(true)
+        );
+        // Another transaction's output, another output of this one, none,
+        // and a bundle that does not read.
+        assert_eq!(holds_output(&answer(&[(other, 0)]), &txid, 0), Ok(false));
+        assert_eq!(
+            holds_output(&answer(&[(beef.clone(), 1)]), &txid, 0),
+            Ok(false)
+        );
+        assert_eq!(holds_output(&answer(&[]), &txid, 0), Ok(false));
+        assert_eq!(
+            holds_output(&answer(&[(vec![1, 2, 3], 0)]), &txid, 0),
+            Ok(false)
+        );
+        // A bundle whose subject is a later transaction, the renewing one
+        // its parent.
+        let mut later = bsv_rs::transaction::Beef::from_binary(&beef).unwrap();
+        let child = raw_tx(&[(txid.as_str(), 0)], &[vec![0x51]]);
+        let child_id = later.merge_raw_tx(child, None).txid();
+        let later = later.to_binary_atomic(&child_id).unwrap();
+        assert_eq!(holds_output(&answer(&[(later, 0)]), &txid, 0), Ok(false));
+        // An answer that is not JSON is an error; another type holds none.
+        assert!(holds_output(b"not json", &txid, 0).is_err());
+        assert_eq!(
+            holds_output(br#"{"type":"freeform","result":{}}"#, &txid, 0),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn the_lookups_bundle_is_held_to_the_figure() {
+        let subject = |beef: &[u8]| {
+            bsv_rs::transaction::Transaction::from_beef_subject(beef, None)
+                .unwrap()
+                .id()
+        };
+        let at = ship_beef_of(ADVERT_BEEF_MAX_BYTES);
+        assert_eq!(holds_output(&answer_of(&at, 0), &subject(&at), 0), Ok(true));
+        // One byte over: not parsed, so it holds nothing.
+        let over = ship_beef_of(ADVERT_BEEF_MAX_BYTES + 1);
+        assert_eq!(
+            holds_output(&answer_of(&over, 0), &subject(&over), 0),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn one_lookup_follows_an_empty_admission_and_none_an_admission() {
+        let settle = body_of(code(), "async fn submit_and_settle(");
+        assert_eq!(settle.matches("overlay_holds(").count(), 1);
+        let asked = settle.find("overlay_holds(").unwrap();
+        assert!(settle[..asked].contains("if empty_admission(&answer, TM_UHRP_TOPIC, vout)"));
+        // Our own overlay, through the binding its submits use, its answer
+        // held to the figure.
+        let lookup = body_of(code(), "async fn overlay_holds(");
+        assert!(lookup.contains("env.service(OVERLAY_SERVICE_BINDING)"));
+        assert!(lookup.contains("read_body_bounded(&mut response, LOOKUP_ANSWER_MAX_BYTES)"));
+        assert!(lookup.contains("holds_output(&body, txid, vout)"));
+        // The engine's word that it applied the transaction before is
+        // logged, and is not the verdict.
+        assert_eq!(APPLIED_BEFORE_HEADER, "X-Overlay-Applied-Before");
+        assert_eq!(code().matches("APPLIED_BEFORE_HEADER").count(), 2);
+        assert!(body_of(code(), "async fn submit_answer(").contains("get(APPLIED_BEFORE_HEADER)"));
+    }
+
+    // ── the submit mode ─────────────────────────────────────────────────
+
+    /// Every submit to the overlay carries `x-submit-mode: broadcast-gated`,
+    /// set beside the topics' header in the one function that makes the
+    /// submit; the lookup and the fan-out's posts to other hosts carry none.
+    #[test]
+    fn every_submit_carries_the_broadcast_gated_mode() {
+        assert_eq!(SUBMIT_MODE_HEADER, "x-submit-mode");
+        assert_eq!(SUBMIT_MODE, "broadcast-gated");
+        let submit = body_of(code(), "async fn submit_answer(");
+        let topics = submit.find(".set(\"X-Topics\", &topics_header)").unwrap();
+        let mode = submit
+            .find(".set(SUBMIT_MODE_HEADER, SUBMIT_MODE)")
+            .unwrap();
+        assert!(topics < mode, "{submit}");
+        assert!(
+            mode < submit.find("Request::new_with_init(").unwrap(),
+            "{submit}"
+        );
+        assert_eq!(code().matches(".set(SUBMIT_MODE_HEADER").count(), 1);
+        assert!(!body_of(code(), "async fn overlay_holds(").contains("SUBMIT_MODE"));
+        assert!(!body_of(code(), "async fn post_beef_to_peer(").contains("SUBMIT_MODE"));
+        // The one submit to the overlay: every admission goes through it.
+        assert_eq!(code().matches("submit_answer(env, ").count(), 1);
+        assert_eq!(code().matches("/submit\", ").count(), 2);
+        assert_eq!(
+            body_of(code(), "async fn submit_and_settle(")
+                .matches("submit_answer(env, overlay_host, tagged)")
+                .count(),
+            1
+        );
+    }
+
+    /// The answers of the mode, as this storage reads each: a 200 admitting
+    /// the output is admitted; a 200 with an empty admission is followed by
+    /// the lookup; a 502 with a retryable body and a 202 with a poll
+    /// reference are pending, with no lookup; the interpreter's verdict is
+    /// refused.
+    #[test]
+    fn the_broadcast_gated_modes_answers_read_as_their_words() {
+        let word = |answer: &SubmitAnswer| {
+            (
+                crate::renewal::admission_word(&read_admission(
+                    answer,
+                    TM_UHRP_TOPIC,
+                    RENEWED_ADVERT_VOUT,
+                )),
+                empty_admission(answer, TM_UHRP_TOPIC, RENEWED_ADVERT_VOUT),
+            )
+        };
+        let admitted = http(
+            200,
+            r#"{"tm_uhrp":{"outputsToAdmit":[0],"coinsToRetain":[]}}"#,
+        );
+        assert_eq!(word(&admitted), ("admitted", false));
+        let empty = http(
+            200,
+            r#"{"tm_uhrp":{"outputsToAdmit":[],"coinsToRetain":[]}}"#,
+        );
+        assert_eq!(word(&empty), ("pending", true));
+        // A 502 with a retryable body (bsv-overlay-cloudflare v0.4.0
+        // `crates/overlay-cloudflare/src/routes.rs:296-305`).
+        for body in [
+            r#"{"status":"error","message":"retry","retryable":true}"#,
+            r#"{"status":"error","code":"ERR_SCRIPT_REFUSED","message":"retry","retryable":true}"#,
+        ] {
+            assert_eq!(word(&http(502, body)), ("pending", false), "{body}");
+        }
+        // A 202 with a poll reference (v0.4.0
+        // `crates/overlay-cloudflare/src/ef_deferred.rs:372-392`).
+        let deferred = serde_json::json!({
+            "status": "accepted",
+            "accepted": true,
+            "deferred": true,
+            "reference": "r1",
+            "poll": "/submit/deferred/r1",
+            "subjectTxid": "ab".repeat(32),
+            "work": "subject",
+            "legsFrom": 0,
+            "budget": {"subjectEfBytes": 1, "batchEfBytes": 1, "corroborationLegs": 1},
+            "message": "the work of this submission is past one request's budget",
+        })
+        .to_string();
+        assert_eq!(word(&http(202, &deferred)), ("pending", false));
+        // The interpreter's verdict.
+        assert_eq!(word(&http(400, SCRIPT_REFUSED_PLAIN)), ("refused", false));
+    }
+
+    // ── the paid request gives the overlay a few seconds ────────────────
+
+    #[test]
+    fn the_paid_request_gives_the_overlay_a_few_seconds() {
+        assert_eq!(ROUTE_ADMISSION_DEADLINE_MS, 3_000);
+        const { assert!(ROUTE_ADMISSION_DEADLINE_MS < ADMISSION_DEADLINE_MS) };
+        // The submit and its one lookup share the caller's deadline; the
+        // fan-out runs only where the caller asks for it.
+        let admit = body_of(code(), "pub async fn admit_uhrp_advert(");
+        let settled = &admit[admit.find("within(").unwrap()..];
+        assert!(
+            settled.starts_with("within(\n") || settled.starts_with("within(submit_and_settle("),
+            "{admit}"
+        );
+        assert!(
+            settled[..settled.find(".await").unwrap()].contains(
+                "submit_and_settle(env, overlay_host, &tagged, txid, RENEWED_ADVERT_VOUT)"
+            ),
+            "{admit}"
+        );
+        assert!(
+            settled[..settled.find(".await").unwrap()].contains("deadline_ms"),
+            "{admit}"
+        );
+        assert_eq!(admit.matches("fan_out_tagged(").count(), 1);
+        assert!(admit.contains(
+            "if fan_out && admission == Admission::Admitted {\n        fan_out_tagged(overlay_host, &tagged, deadline_ms).await;"
+        ));
+        // The queue's fan-out of an advert admitted in a request; one
+        // fan-out in the module, under the caller's deadline.
+        let later = body_of(code(), "pub async fn fan_out_advert(");
+        assert!(later.contains("fan_out_tagged(overlay_host, &tagged, deadline_ms)"));
+        let fan_out = body_of(code(), "async fn fan_out_tagged(");
+        assert!(
+            fan_out.contains("within(fan_out_to_mainnet_peers(overlay_host, tagged), deadline_ms)")
+        );
+        assert_eq!(code().matches("fan_out_to_mainnet_peers(").count(), 2);
     }
 }

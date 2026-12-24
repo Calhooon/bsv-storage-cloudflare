@@ -157,7 +157,7 @@ dependencies = [
  "async-trait",
  "base64",
  "bsv-middleware-core 0.4.7",
- "bsv-rs 0.8.15",
+ "bsv-rs 0.8.17",
  "console_error_panic_hook",
  "futures",
  "getrandom",
@@ -194,7 +194,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "22c14ebee6b318d982fb1486f9a2f2e0f974f7e719e8b522f0dcdbd3a9959b48"
 dependencies = [
  "async-trait",
- "bsv-rs 0.8.15",
+ "bsv-rs 0.8.17",
  "getrandom",
  "hex",
  "serde",
@@ -255,9 +255,9 @@ dependencies = [
 
 [[package]]
 name = "bsv-rs"
-version = "0.8.15"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80750109b872c4c3b99004513d03003ace44d117de1d279cf0559ff2d30af848"
+checksum = "3469f344bbb1d202a5ff0c2f0a4b8377ed597c6a7926c853b7d5022e442f2071"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1118,13 +1118,14 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "new"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "base64",
  "bsv-middleware-cloudflare 0.7.8",
- "bsv-rs 0.8.15",
+ "bsv-rs 0.8.17",
  "chrono",
  "console_error_panic_hook",
+ "futures-util",
  "getrandom",
  "hex",
  "hmac 0.12.1",

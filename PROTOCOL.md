@@ -127,7 +127,7 @@ satPrice = max(MIN_SATOSHI_PRICE, floor(usdPrice * exchangeRateInSatoshis))
 ```
 
 **Validation Rules**
-- `fileSize`: Must be integer, must be > 0, must be <= 11,000,000,000 bytes (~10.2 GB)
+- `fileSize`: Must be integer, must be > 0, must be <= 5,363,466,240 bytes in this Worker (the TS reference: 11,000,000,000)
 - `retentionPeriod`: Must be positive integer >= MIN_HOSTING_MINUTES
 - `req.auth.identityKey`: Must be present (set by auth middleware)
 
@@ -157,12 +157,122 @@ uploadURL = bucketFile.getSignedUrl({
 - URL generation: `src/utils/getUploadURL.ts:33–73`
 
 **Rust-port hardening deviation (the-composer #43)**: the R2 presigned PUT
-additionally signs `content-length = fileSize`, and `requiredHeaders` gains a
-third `content-length` entry. The TS reference signs nothing about body size,
-so a client could pay for `fileSize=1` and PUT up to 11 GB; with the size in
-`X-Amz-SignedHeaders`, R2 rejects any PUT whose `Content-Length` differs from
-the quoted-and-paid byte count. Wire shape is otherwise unchanged (parity
-fixtures treat `requiredHeaders` as a volatile string map).
+additionally signs `content-length = fileSize` and `if-none-match: *`, and
+`requiredHeaders` gains both entries. With the size in
+`X-Amz-SignedHeaders`, R2 rejects any PUT whose `Content-Length` differs
+from the quoted-and-paid byte count (403). With `if-none-match: *`, R2
+stores the file when none is stored under the URL's object and answers `412
+PreconditionFailed` otherwise
+(<https://developers.cloudflare.com/r2/api/s3/conditional-operations/>): a
+412 after a PUT whose answer was lost says the file is stored. A client
+sends every header of `requiredHeaders`. Wire shape is otherwise unchanged
+(parity fixtures treat `requiredHeaders` as a volatile string map).
+
+**This Worker's `/upload` checks are free** (`src/routes/upload.rs`,
+`src/lib.rs`): a body with a `fileSize` that is not a whole number or is
+over 5,363,466,240 (`ERR_INVALID_SIZE`; R2's limit for one PUT,
+<https://developers.cloudflare.com/r2/platform/limits/>, and `/quote`'s
+too), or a `retentionPeriod` under `MIN_HOSTING_MINUTES` or over 69,000,000
+(`ERR_INVALID_RETENTION_PERIOD`), is priced at 0, a free pass, and answered
+400. The object identifier is drawn before the price; a failure is `500
+ERR_INTERNAL_UPLOAD` on a free pass.
+
+**What a paid route needs is checked before its price** (`src/ready.rs`), on
+`/upload` and `/renew`: its bindings, variables and secrets, the wallet's and
+the overlay's URLs and a price above zero among them, and the tables of
+`CLAIMS`. When one is absent or not of a form the code can use (one that is
+well formed and wrong is not found: DEPLOYMENT.md, Step 8) the answer is
+`503 ERR_PAYMENT_UNAVAILABLE` (`retryable: true`, `Retry-After: 5`), with or
+without a payment in the request; a payment sent with it is not read, and the
+client sends the same one again. The same code is answered when the record of
+the request's payment cannot be read, or cannot be written: the wallet is then
+not asked. `SERVER_PRIVATE_KEY` and `AUTH_SESSIONS` are read before the check,
+by the request's authentication: without either the answer is an unsigned 500,
+and no payment is read.
+
+**A payment the wallet does not credit**, on `/upload` and `/renew` alike. A
+payment is recorded before the wallet is asked about it, and only a credit
+ends its record, whether or not the request lasts to its answer: once the
+wallet is asked, every end of the call that is not its acceptance, a refusal
+among them, is the signed 503:
+
+```json
+{
+  "status": "error",
+  "code": "ERR_PAYMENT_UNCONFIRMED",
+  "description": "This host has no word yet that the payment was taken. It is recorded under <txid>. Present the same payment again: it is taken once and served at most once. Do not send a new payment unless walletDescription, the wallet's own answer, says this one will not be taken.",
+  "paymentTxid": "<txid>",
+  "retryable": true,
+  "walletDescription": "<the wallet's sentence>"
+}
+```
+
+`walletDescription` is the wallet's own sentence, unchanged, when the wallet
+answered this request with one; otherwise the field is absent and the
+description ends "Do not send a new payment." It is for a person to read:
+whether to present the same payment again or to make a new one is the payer's
+decision, and this Worker does not make it.
+
+The client sends the same request with the same `x-bsv-payment` header after
+`Retry-After` (5 seconds). The payment is asked of the wallet again, at the
+price it was made for, and one request is served; any other that presents it
+is the 409. A payment whose request ended before the payment was recorded is
+recorded when it is presented again, and is then asked of the wallet and served
+at most once in the same way, at the price of that request: when that is above what was
+paid the answer is a 400 and the wallet is not asked. Until a recorded payment is
+settled, every answer to its payer that is not the service is this one,
+whatever the request asks for: on a deployment that lacks something, for a body
+the route does not take, for a file not found or not stored. It is also the answer when the wallet credited the payment and
+the grant could not be written: nothing is served then, and the same payment is
+sent again. When the grant was written and only its write's answer did not
+arrive, that next presentation is the 409, and the payment is the operator's to
+settle.
+
+**What the payment is for.** The price is for the size and the term asked
+for, and the term's clock runs from the payment, not from the PUT. The upload
+URL lives seven days (604,000 seconds). An upload not put inside that life
+ends (`no_file`) and its payment stays on the operator's list by name: the
+service makes no refund by itself; the operator may.
+
+**After the payment is taken**, on `/upload` and `/renew` alike, every
+answer that is not a success carries `paymentTxid`, the payment's
+transaction, as do the 503 `ERR_PAYMENT_UNCONFIRMED` and the 409 for the
+same payment sent again. The payment's `payment_grants` row names the same
+transaction and, for `/upload`, the object identifier.
+
+**A paid upload has a row from its payment on** (`src/claims.rs`): the grant
+and the upload's `renewals` row, under `upload:<object identifier>`, naming
+the payment, its outcome `awaiting_file`, are written in one transaction
+before the upload URL is made. When they cannot be written nothing is
+granted: the answer is the 503 `ERR_PAYMENT_UNCONFIRMED` above.
+
+**From the PUT to the advert** (`src/queue/mod.rs`, `src/pass.rs`): the
+object's create event reaches the post-upload queue. A delivery first
+takes the upload's `renewals` row by its key, the object identifier, and
+sets its outcome `advertising`: the row is that delivery's alone for 30
+minutes. Then it reads the object's metadata, keeps the object's ETag and
+version on the row, asks the wallet whether the object's advert stands (one a
+broadcaster took), hashes the object as a
+stream, and makes the advert as `/advertise` does. Once a broadcaster took it
+the row reads `advertised` with the advert's txid; otherwise it reads `owed`,
+with the reason. Another file stored under the same object is not advertised
+under the payment: the row is `stopped`. A row still `owed` after the queue's
+deliveries has its event put on the queue again by the hourly pass, up to
+72 runs; it is `stopped`, its payment and reason kept, after those, or when
+the object is not stored, names no uploader or expiry, or its term has
+ended (DEPLOYMENT.md, "The renewals and the hourly pass"). From
+900 seconds after the payment on, each run of the hourly pass asks for the
+objects of rows still `awaiting_file`, one HEAD each, at most 100 a run,
+oldest first: there, and stored at least 900 seconds ago, the upload is
+`owed` and its event is put on the queue; not there, it is asked for again on
+a later run, until 690,400 seconds after the payment (the upload URL's
+604,000 and a day), when no file was put and the row ends `no_file`.
+
+**A renewal is for the file advertised.** Before its price `/renew` HEADs the
+stored object. A file whose upload's row keeps an identity is compared by the
+advert's content length and by the ETag, version and UHRP URL of the row; a
+file with no recorded identity is compared by its content length. An object
+that is not there, or not that one, is the free `404 ERR_FILE_NOT_FOUND`.
 
 ---
 
@@ -251,6 +361,11 @@ GET /find?uhrpUrl=uhrp://...
 3. Extracts `objectIdentifier` from tag `object_identifier_{hexEncoded}`
 4. Fetches GCS metadata for file `cdn/{objectIdentifier}`
 5. **No write**
+
+**This Worker's `/find`** (`src/routes/find.rs`): a `uhrpUrl` that is a
+UHRP URL, with or without its `uhrp://` scheme, is looked up in the
+canonical form adverts are tagged with (`uhrp://<base58check>`); any other
+string is looked up as given.
 
 **Lookup Flow** (line refs: `src/utils/getMetadata.ts:26–80`)
 ```
@@ -527,21 +642,26 @@ storage.bucket(GCP_BUCKET_NAME).file(`cdn/${objectIdentifier}`).setMetadata({
 **Line References**
 - Route handler: `src/routes/renew.ts:34–229`
 
-**This Worker's `/renew` (0.3.5), in order** (`src/routes/renew.rs`,
+**This Worker's `/renew` (0.3.6), in order** (`src/routes/renew.rs`,
 `src/renewal.rs`, `src/pass.rs`):
 
-1. Before any 402: parse the body; `listOutputs` the advert by its
-   `uhrp_url_<hex>` tag (any identity), the one with the largest
+1. Before any 402: parse the body (`additionalMinutes` from 1 to
+   69,000,000, or a free `400 ERR_INVALID_TIME`); `listOutputs` the advert
+   by its `uhrp_url_<hex>` tag (any identity), the one with the largest
    `expiry_time_*`; field 4 of its PushDrop is the size priced; then a HEAD
    of the stored object `cdn/<object identifier>` through the binding (no
    byte read). A missing object, or one whose size differs from field 4, is
    a free `404 ERR_FILE_NOT_FOUND`.
 2. The payment door: the 402, the claim, `internalizeAction`, the grant row
-   `paid`.
-3. The renewing step: `createAction` spending the old advert, the
-   signature, the Atomic BEEF; then the renewal's `renewals` row (the
-   payment's txid, the renewing txid, the advert's bytes, the outcome
-   `no_word`), and only then `processAction` with `isNoSend: false`,
+   `paid` and, in the same transaction, the renewal's `renewals` row (the
+   payment's txid, the outcome `not_made`). The 402's body names the term the price is for: `prevExpiryTime`,
+   the advert's expiry, and `newExpiryTime`, the expiry a renewal paid now is
+   served at.
+3. The renewing step: the new expiry is the later of the advert's expiry
+   and now, and `additionalMinutes` after it, so every minute paid for lies
+   ahead; then `createAction` spending the old advert, the
+   signature, the Atomic BEEF; then the renewal's row (the renewing txid,
+   the advert's bytes, the outcome `no_word`), and only then `processAction` with `isNoSend: false`,
    `isDelayed: false`. If the row cannot be written the transaction is not
    handed over and the renewal is not made. After any answer of
    `processAction` that is not a take, one `findProvenTxReqs` read of the
@@ -557,17 +677,36 @@ storage.bucket(GCP_BUCKET_NAME).file(`cdn/${objectIdentifier}`).setMetadata({
    name with no record of the txid, is followed by the release of the
    action in the wallet.
 4. Taken: the signed 200 `{status, prevExpiryTime, newExpiryTime, amount,
-   overlayAdmitted}` and the grant `granted`. The renewed advert is then
-   submitted to the overlay (`tm_uhrp`); `overlayAdmitted` is true when the
-   overlay's admission names the advert's output. A 400 in the overlay's
-   error shape naming its script interpreter's refusal of the spend
-   (`ERR_SCRIPT_REFUSED`, or a message starting `script verification
-   failed (subject `) is a refusal, recorded with its reason; every other
-   answer, every other 4xx included, is a fault and puts one re-submit on
-   the post-upload queue, then the hourly pass.
+   overlayAdmitted, overlayAdmission}` and the grant `granted`. The renewed
+   advert is first submitted to the overlay (`tm_uhrp`, with the header
+   `x-submit-mode: broadcast-gated`, as every submit of this Worker to its
+   overlay is); the request gives
+   the submit and, after an empty admission, one lookup of the advert's
+   outpoint at the same overlay (`ls_uhrp`, `{"outpoint":
+   "<renewing txid>.0"}`) 3 seconds together. `overlayAdmission` is one of
+   three words:
+   - `admitted`: the overlay's admission names the advert's output, or its
+     lookup holds that output with the renewing transaction as the BEEF's
+     subject;
+   - `refused`: a 400 in the overlay's error shape naming its script
+     interpreter's refusal of the spend (`ERR_SCRIPT_REFUSED`, or a message
+     starting `script verification failed (subject `), recorded with its
+     reason;
+   - `pending`: every other answer, every other 4xx included, no answer
+     within the 3 seconds, and an empty admission the lookup did not
+     settle; one re-submit goes on the post-upload queue, then the hourly
+     pass.
+
+   `overlayAdmitted` is `true` when admitted, `false` when refused, and
+   absent while pending. The fan-out of an admitted advert to mainnet peers
+   is put on the queue; the request does not wait for it.
 5. Not made: `500 ERR_RENEWAL_NOT_MADE`; no word: `502
    ERR_RENEWAL_UNCONFIRMED`. Each names `paymentTxid` and keeps the grant
-   `paid`, with a `renewals` row.
+   `paid`, with a `renewals` row. After an unconfirmed renewal the payer
+   sends no second payment: the hourly pass asks the wallet for the word,
+   and once a broadcaster took the transaction, `/find` answers the new
+   expiry. The payer keeps `paymentTxid`, by which an operator finds the
+   row.
 
 The route reads and writes no byte of the stored object.
 
@@ -588,6 +727,10 @@ in bsv-blockchain/ts-stack at `57c5f13055b555b83c1ef368fff3650abd21b6ef`):
   reference advances it with a metadata-only write
   (`src/utils/extendObjectRetention.ts:4-27`, called at
   `src/routes/renew.ts:156`).
+- The new expiry is counted from the later of the advert's expiry and now;
+  the reference counts it from the advert's expiry.
+- The 200 adds `overlayAdmitted` and `overlayAdmission` after the
+  reference's four fields (step 4 above).
 
 ---
 
@@ -699,6 +842,27 @@ storageFile.setMetadata({
 **Line References**
 - Route handler: `src/routes/advertise.ts:31–69`
 - Advertisement creation: `src/utils/createUHRPAdvertisement.ts:23–93`
+
+**This Worker's `/advertise`** (`src/routes/advertise.rs`): the admin gate
+is a BRC-31 identity-key allowlist. The `uhrpUrl` is accepted with or
+without its `uhrp://` scheme, and the advert is tagged with its canonical
+form. The advert's Atomic BEEF is built and its row opened under
+`advert:<txid>` in `renewals` (`advertising`, its admission `pending`) before
+`processAction` hands the advert to the wallet; when the row cannot be
+written the answer is `500 ERR_INTERNAL` and the advert is not
+handed over. The wallet's answer is read as `/renew` reads it
+(`renewal::outcome_of`), with one read of the wallet's record where the
+answer names no take: an advert the wallet did not make has its row `owed`
+and `stopped` and is `500 ERR_INTERNAL`; one with no word yet keeps its row
+`pending` and is `502 ERR_INTERNAL`: the hourly pass asks the wallet for the
+word and submits the advert once a broadcaster took it. Once a
+broadcaster took the advert the row reads `advertised`, and its
+admission is read as `/renew`'s is (the submit and, after an empty
+admission, one lookup, 3 seconds together) and recorded on that row; a
+pending admission goes on the queue and to the hourly pass, and an
+admitted advert's fan-out on the queue. The 200 adds `overlayAdmission`
+(`admitted`, `pending` or `refused`) to the reference's
+`{status: "success"}`.
 
 ---
 
@@ -985,13 +1149,12 @@ Pricing reports `model: "per-GB-month"`, `currency: "USD"`, `margin: "0%"`,
 |---|---|
 | `minimum_satoshis` | Shared `quote::MIN_SATOSHI_PRICE`, 1,000. |
 | `minimum_retention_minutes` | `MIN_HOSTING_MINUTES`, using quote's parser; missing, unparseable or NaN values yield zero. |
-| `maximum_file_size_bytes`, `maximum_file_size_human` | Shared `upload::MAX_UPLOAD_BYTES`, 11,000,000,000 bytes; enforced by `/upload`. |
-| `maximum_retention_minutes`, `maximum_retention_human` | Shared `quote::MAX_RETENTION_MINUTES`, 69,000,000 minutes; enforced by `/quote`. |
+| `maximum_file_size_bytes`, `maximum_file_size_human` | Shared `upload::MAX_UPLOAD_BYTES`, 5,363,466,240 bytes; enforced by `/quote` and `/upload`. |
+| `maximum_retention_minutes`, `maximum_retention_human` | Shared `quote::MAX_RETENTION_MINUTES`, 69,000,000 minutes; enforced by `/quote`, `/upload` and `/renew`. |
 
 `src/validation.rs` contains no validators. Quote requires integer, positive
-file sizes and integer, nonzero retention; upload has a size cap but no
-integer-retention check or maximum-retention check. These existing differences
-are described in the manifest rather than introducing new validation.
+file sizes and integer, nonzero retention; upload has the same size cap and the
+same maximum retention, and no integer-retention check.
 
 `bsv_usd` comes from one call to the quote's WhatsOnChain fetch per discovery
 request, with the same 15 USD/BSV fallback on failure or an invalid rate.

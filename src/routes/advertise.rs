@@ -29,19 +29,37 @@
 //! 6. `wallet.create_action({outputs, ...})` → unsigned template.
 //! 7. `sign_transaction` for the P2PKH change inputs (no PushDrop input on
 //!    `/advertise`).
-//! 8. `wallet.process_action({rawTx, isNewTx, isNoSend: false})` — wallet-infra
+//! 8. The Atomic BEEF of the advert, and its row under
+//!    `renewal::advert_prefix` (its admission `pending`), before the advert
+//!    is handed to the wallet; then
+//!    `wallet.process_action({rawTx, isNewTx, isNoSend: false})` — wallet-infra
 //!    broadcasts via ARC, status → 'sending' → 'unproven' on ARC accept,
 //!    → 'completed' once the monitor finds the merkle proof. This puts the
 //!    output on the every-5-min `check_for_proofs` path instead of the
-//!    once-per-day `check_no_sends` path that 'nosend' would use.
-//! 9. Overlay `/submit` with `x-topics: ["tm_uhrp"]`.
-//! 10. Return `{status: "success"}`.
+//!    once-per-day `check_no_sends` path that 'nosend' would use. The
+//!    answer is read as `/renew` reads one (`renewal::outcome_of`): taken by
+//!    a broadcaster, it is advertised; not made, the row is stopped and the
+//!    answer is 500; no word, the row stays pending for the pass and the
+//!    answer is 502.
+//! 9. Overlay `/submit` with `x-topics: ["tm_uhrp"]` and `x-submit-mode:
+//!    broadcast-gated`, within
+//!    `overlay::ROUTE_ADMISSION_DEADLINE_MS` for the submit and, after an
+//!    empty admission, its one lookup. After `processAction`, its admission
+//!    is recorded on its row (`admitted`, `pending` or `refused`): a pending
+//!    one goes on the queue and to the hourly pass, as a renewed advert's
+//!    does; an admitted one's fan-out to mainnet peers goes on the queue.
+//! 10. Return `{status: "success", overlayAdmission}`.
+//!
+//! The URL is read in its canonical form ([`canonical_uhrp_url`]): with or
+//! without its `uhrp://` scheme, the advert is tagged with
+//! `uhrp://<base58check>`, the form `/find` and `/renew` look up.
 
 use crate::error::{
-    ERR_ADVERTISE_INTERNAL, ERR_INVALID_REQUEST, ERR_MISSING_IDENTITY_KEY, ERR_OVERLAY_BROADCAST,
-    ERR_UNAUTHORIZED,
+    ERR_ADVERTISE_INTERNAL, ERR_INVALID_REQUEST, ERR_MISSING_IDENTITY_KEY, ERR_UNAUTHORIZED,
 };
-use crate::overlay::{overlay_url_from_env, submit_uhrp_advert};
+use crate::overlay::{admit_uhrp_advert, overlay_url_from_env, ROUTE_ADMISSION_DEADLINE_MS};
+use crate::ready;
+use crate::renewal::{self, Admission, Outcome};
 use crate::types::{AdvertiseRequest, AdvertiseResponse, ErrorBody};
 use crate::uhrp::pushdrop::{build_uhrp_advert_lock, UhrpAdvertFields};
 use crate::wallet::brc42::{
@@ -50,7 +68,9 @@ use crate::wallet::brc42::{
 };
 use crate::wallet::client::Wallet;
 use crate::wallet::signer::sign_transaction;
-use crate::wallet::types::{CreateActionOutput, CreateActionRequest, ProcessActionRequest};
+use crate::wallet::types::{
+    AbortActionRequest, CreateActionOutput, CreateActionRequest, ProcessActionRequest,
+};
 
 use bsv_rs::primitives::ec::{PrivateKey, PublicKey};
 use bsv_rs::primitives::encoding::{from_base58, Writer};
@@ -83,9 +103,9 @@ pub async fn handle(body: &[u8], identity_key: &str, env: &Env) -> (Value, u16) 
     }
 
     // ── Admin gate ────────────────────────────────────────────────────────
-    let admin_list_raw = match env.secret(ADMIN_IDENTITY_KEYS_SECRET) {
-        Ok(s) => s.to_string(),
-        Err(_) => {
+    let admin_list_raw = match ready::secret(env, ADMIN_IDENTITY_KEYS_SECRET) {
+        Some(list) => list,
+        None => {
             // No allowlist → no admin can authenticate. Same response shape
             // as the TS server's `ADMIN_TOKEN` missing branch
             // (`advertise.ts:32–37`).
@@ -136,23 +156,31 @@ pub async fn handle(body: &[u8], identity_key: &str, env: &Env) -> (Value, u16) 
     let expiry_time_u: u64 = expiry_time_f as u64;
     let content_length_u: u64 = file_size as u64;
 
+    let Some(uhrp_url) = canonical_uhrp_url(&uhrp_url) else {
+        return error(ERR_INVALID_REQUEST, "Invalid uhrpUrl.", 400);
+    };
     let hash = match uhrp_url_to_hash(&uhrp_url) {
         Some(h) => h,
         None => return error(ERR_INVALID_REQUEST, "Invalid uhrpUrl.", 400),
     };
 
-    match create_advertisement(
-        env,
-        &uhrp_url,
-        &object_identifier,
-        &uploader_identity_key,
-        content_length_u,
-        expiry_time_u,
+    let advert = Advert {
+        uhrp_url: &uhrp_url,
+        object_identifier: &object_identifier,
+        uploader_identity_key: &uploader_identity_key,
+        content_length: content_length_u,
+        expiry_time: expiry_time_u,
         hash,
-    )
-    .await
-    {
-        Ok(()) => (json!(AdvertiseResponse { status: "success" }), 200),
+        payment_txid: "",
+    };
+    match create_advertisement(env, &advert).await {
+        Ok((_, admission)) => (
+            json!(AdvertiseResponse {
+                status: "success",
+                overlay_admission: renewal::admission_word(&admission),
+            }),
+            200,
+        ),
         Err(err) => error(err.code, err.description, err.status),
     }
 }
@@ -171,7 +199,22 @@ pub(crate) struct AdvertiseError {
     pub(crate) status: u16,
 }
 
-/// Build, sign, process, and broadcast a UHRP advertisement.
+/// What an advertisement says, and the payment it was paid with.
+pub(crate) struct Advert<'a> {
+    pub(crate) uhrp_url: &'a str,
+    pub(crate) object_identifier: &'a str,
+    pub(crate) uploader_identity_key: &'a str,
+    pub(crate) content_length: u64,
+    pub(crate) expiry_time: u64,
+    pub(crate) hash: [u8; 32],
+    /// The txid of the payment of the upload it advertises, for its row;
+    /// empty for none.
+    pub(crate) payment_txid: &'a str,
+}
+
+/// Build, sign, process, and broadcast a UHRP advertisement; its txid and
+/// the overlay's admission of it, once a broadcaster took it
+/// ([`renewal::outcome_of`]). Any other end is an error.
 ///
 /// Callable from two places:
 /// - `handle()` — HTTP `/advertise` handler (PROTOCOL.md §6).
@@ -183,13 +226,17 @@ pub(crate) struct AdvertiseError {
 ///   adverts regardless of entry point.
 pub(crate) async fn create_advertisement(
     env: &Env,
-    uhrp_url: &str,
-    object_identifier: &str,
-    uploader_identity_key: &str,
-    content_length: u64,
-    expiry_time: u64,
-    hash: [u8; 32],
-) -> Result<(), AdvertiseError> {
+    advert: &Advert<'_>,
+) -> Result<(String, Admission), AdvertiseError> {
+    let &Advert {
+        uhrp_url,
+        object_identifier,
+        uploader_identity_key,
+        content_length,
+        expiry_time,
+        hash,
+        payment_txid,
+    } = advert;
     let wallet = Wallet::from_env(env).map_err(|_| AdvertiseError {
         code: ERR_ADVERTISE_INTERNAL,
         description: "Wallet unavailable.",
@@ -201,14 +248,11 @@ pub(crate) async fn create_advertisement(
     // `${HOSTING_DOMAIN}/cdn/${objectIdentifier}`; the Rust port uses
     // `PUBLIC_URL_BASE` (set in wrangler.toml as the R2 custom-domain
     // endpoint).
-    let public_url_base = env
-        .var("PUBLIC_URL_BASE")
-        .map_err(|_| AdvertiseError {
-            code: ERR_ADVERTISE_INTERNAL,
-            description: "PUBLIC_URL_BASE not set.",
-            status: 500,
-        })?
-        .to_string();
+    let public_url_base = ready::var(env, "PUBLIC_URL_BASE").ok_or(AdvertiseError {
+        code: ERR_ADVERTISE_INTERNAL,
+        description: "PUBLIC_URL_BASE not set.",
+        status: 500,
+    })?;
     let public_url = format!(
         "{}/cdn/{}",
         public_url_base.trim_end_matches('/'),
@@ -331,7 +375,49 @@ pub(crate) async fn create_advertisement(
         }
     })?;
 
-    // ── processAction (record only; we broadcast via overlay) ─────────────
+    // ── Build AtomicBEEF from (input ancestry) + (new signed tx) ──────────
+    // rust-overlay's topic managers call `Transaction::from_beef()` on the
+    // body of /submit — they expect an AtomicBEEF with the full ancestor
+    // chain, not a bare raw tx. We build one by merging the template's
+    // input_beef with our signed raw tx and serializing atomic-rooted at our
+    // new txid. Built before the advert is handed to the wallet, as its row is.
+    let atomic_beef = bsv_rs::transaction::Beef::from_binary(&template.input_beef)
+        .map_err(|e| {
+            worker::console_error!("advertise: Beef::from_binary failed: {e}");
+            "input BEEF parse failed."
+        })
+        .and_then(|mut beef| {
+            beef.merge_raw_tx(signed.raw_tx.clone(), None);
+            beef.to_binary_atomic(&signed.txid).map_err(|e| {
+                worker::console_error!("advertise: to_binary_atomic failed: {e}");
+                "AtomicBEEF build failed."
+            })
+        });
+    let atomic_beef = match atomic_beef {
+        Ok(atomic_beef) => atomic_beef,
+        Err(description) => {
+            release(&wallet, &template.reference).await;
+            return Err(AdvertiseError {
+                code: ERR_ADVERTISE_INTERNAL,
+                description,
+                status: 500,
+            });
+        }
+    };
+
+    // ── The row, before the advert is handed over: a request that ends at
+    // any later point leaves its admission to the pass. ──
+    if let Err(e) = crate::pass::open_advert(env, &signed.txid, &atomic_beef, payment_txid).await {
+        worker::console_error!("advertise: the advert's row was not written: {e}");
+        release(&wallet, &template.reference).await;
+        return Err(AdvertiseError {
+            code: ERR_ADVERTISE_INTERNAL,
+            description: "The advert's row was not written.",
+            status: 500,
+        });
+    }
+
+    // ── processAction: the wallet records the advert and sends it ─────────
     let process_req = ProcessActionRequest {
         is_new_tx: true,
         is_send_with: false,
@@ -344,79 +430,70 @@ pub(crate) async fn create_advertisement(
         raw_tx: Some(signed.raw_tx.clone()),
         send_with: vec![],
     };
-    wallet
-        .process_action(&process_req)
-        .await
-        .map_err(|_| AdvertiseError {
-            code: ERR_ADVERTISE_INTERNAL,
-            description: "processAction failed.",
-            status: 500,
-        })?;
-
-    // ── Build AtomicBEEF from (input ancestry) + (new signed tx) ──────────
-    // rust-overlay's topic managers call `Transaction::from_beef()` on the
-    // body of /submit — they expect an AtomicBEEF with the full ancestor
-    // chain, not a bare raw tx. Matches rust-bsv-worm/src/overlay/registration.rs
-    // where the wallet's createAction returns a BEEF directly; for us, we
-    // build one by merging the template's input_beef with our signed raw tx
-    // and serializing atomic-rooted at our new txid. Uses the
-    // bsv_sdk::transaction::Beef API per the REFUND-POC pattern in memory.
-    let mut beef = bsv_rs::transaction::Beef::from_binary(&template.input_beef).map_err(|e| {
-        worker::console_error!("advertise: Beef::from_binary failed: {e}");
-        AdvertiseError {
-            code: ERR_ADVERTISE_INTERNAL,
-            description: "input BEEF parse failed.",
-            status: 500,
+    let answer = wallet.process_action_answered(&process_req).await;
+    let (outcome, release_it) = renewal::outcome_of(&wallet, &answer, &signed.txid).await;
+    if release_it {
+        release(&wallet, &template.reference).await;
+    }
+    match outcome {
+        Outcome::Taken => {}
+        Outcome::NotMade => {
+            crate::pass::stop_advert(env, &signed.txid).await;
+            return Err(AdvertiseError {
+                code: ERR_ADVERTISE_INTERNAL,
+                description: "processAction failed.",
+                status: 500,
+            });
         }
-    })?;
-    beef.merge_raw_tx(signed.raw_tx.clone(), None);
-    let atomic_beef = beef.to_binary_atomic(&signed.txid).map_err(|e| {
-        worker::console_error!("advertise: to_binary_atomic failed: {e}");
-        AdvertiseError {
-            code: ERR_ADVERTISE_INTERNAL,
-            description: "AtomicBEEF build failed.",
-            status: 500,
+        // Its row stays pending: the pass asks the wallet about it.
+        Outcome::NoWord => {
+            return Err(AdvertiseError {
+                code: ERR_ADVERTISE_INTERNAL,
+                description: "This host has no word yet that the advertisement was sent.",
+                status: 502,
+            });
         }
-    })?;
+    }
     worker::console_error!(
         "advertise: submitting AtomicBEEF ({} bytes, txid={})",
         atomic_beef.len(),
         signed.txid
     );
 
-    // ── Overlay SHIP broadcast ────────────────────────────────────────────
+    // ── The overlay's admission ───────────────────────────────────────────
     //
-    // If this fails, processAction has already committed state (UTXO marked
-    // `spent_by=<advert_tx>`, tx status `nosend` in wallet-infra). We'd lose
-    // funds for 30+ min waiting on `fail_abandoned` cleanup. Instead, call
-    // `abortAction` here to roll back cleanly — matches TS wallet-toolbox's
-    // `processAction`/`abortAction` symmetry.
-    let overlay_url = overlay_url_from_env(env);
-    if let Err(e) = submit_uhrp_advert(env, &overlay_url, &atomic_beef).await {
-        worker::console_error!("overlay broadcast failed: {:?}", e);
-        let abort_req = crate::wallet::types::AbortActionRequest {
-            reference: template.reference.clone(),
-        };
-        match wallet.abort_action(&abort_req).await {
-            Ok(r) => worker::console_error!(
-                "overlay-fail abort: aborted={} (tx ref={})",
-                r.aborted,
-                template.reference
-            ),
-            Err(ae) => worker::console_error!(
-                "overlay-fail abort call itself failed: {} (tx ref={})",
-                ae,
-                template.reference
-            ),
-        }
-        return Err(AdvertiseError {
-            code: ERR_OVERLAY_BROADCAST,
-            description: "Overlay broadcast failed.",
-            status: 500,
-        });
+    // After processAction: a few seconds for the overlay, then its admission
+    // is recorded in three words: a pending one goes on the queue and to the
+    // pass, an admitted one's fan-out on the queue.
+    let admission = admit_uhrp_advert(
+        env,
+        &overlay_url_from_env(env),
+        &atomic_beef,
+        &signed.txid,
+        ROUTE_ADMISSION_DEADLINE_MS,
+        false,
+    )
+    .await;
+    if admission != Admission::Admitted {
+        worker::console_error!(
+            "advertise: the overlay's answer for {}: {admission:?}",
+            signed.txid
+        );
     }
+    crate::pass::record_advert(env, &signed.txid, &atomic_beef, &admission).await;
+    Ok((signed.txid, admission))
+}
 
-    Ok(())
+/// Release the wallet's action before the advert is handed over: its
+/// inputs are released. A failure is logged.
+async fn release(wallet: &Wallet<'_>, reference: &str) {
+    let req = AbortActionRequest {
+        reference: reference.to_string(),
+    };
+    match wallet.abort_action(&req).await {
+        Ok(r) => worker::console_log!("advertise: the action {reference} released: {}", r.aborted),
+        Err(e) => worker::console_error!("advertise: the action {reference} not released: {e}"),
+    }
 }
 
 /// Build the PushDrop fields (0..4) and their signature as the PushDrop
@@ -534,6 +611,15 @@ pub(crate) fn uhrp_url_to_hash(url: &str) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&decoded[prefix_len..hash_end]);
     Some(out)
+}
+
+/// A UHRP URL in its canonical form: decoded to its hash
+/// ([`uhrp_url_to_hash`]: with or without its `uhrp://` scheme, the
+/// canonical or the 0x01 form) and written again in the canonical form,
+/// `uhrp://<base58check>`; `None` when it is not one.
+pub(crate) fn canonical_uhrp_url(url: &str) -> Option<String> {
+    uhrp_url_to_hash(url)
+        .map(|hash| format!("{UHRP_SCHEME}{}", crate::uhrp::hash::url_from_hash(&hash)))
 }
 
 /// Assemble the tag list for a fresh advertisement, matching TS
@@ -782,8 +868,160 @@ mod tests {
 
     #[test]
     fn advertise_response_serializes_to_status_success() {
-        let body = AdvertiseResponse { status: "success" };
-        let got = serde_json::to_string(&body).unwrap();
-        assert_eq!(got, r#"{"status":"success"}"#);
+        for word in ["admitted", "pending", "refused"] {
+            let body = AdvertiseResponse {
+                status: "success",
+                overlay_admission: word,
+            };
+            let got = serde_json::to_string(&body).unwrap();
+            assert_eq!(
+                got,
+                format!(r#"{{"status":"success","overlayAdmission":"{word}"}}"#)
+            );
+        }
+    }
+
+    #[test]
+    fn a_uhrp_url_reads_in_its_canonical_form() {
+        let bare = derive_uhrp_url(b"a canonical form");
+        let canonical = format!("{UHRP_SCHEME}{bare}");
+        assert_eq!(canonical_uhrp_url(&bare), Some(canonical.clone()));
+        assert_eq!(canonical_uhrp_url(&canonical), Some(canonical.clone()));
+        // The 0x01 form of the same hash reads as the canonical one.
+        let hash = bsv_rs::primitives::hash::sha256(b"a canonical form");
+        let mut form_01 = vec![0x01];
+        form_01.extend_from_slice(&hash);
+        let checksum = bsv_rs::primitives::hash::sha256d(&form_01);
+        form_01.extend_from_slice(&checksum[..4]);
+        let form_01 = bsv_rs::primitives::encoding::to_base58(&form_01);
+        assert_eq!(canonical_uhrp_url(&form_01), Some(canonical));
+        for not_one in ["", "uhrp://", "uhrp://not-valid-base58!", "abc"] {
+            assert_eq!(canonical_uhrp_url(not_one), None, "{not_one}");
+        }
+    }
+
+    /// `/advertise` tags its advert with the URL's canonical form, the form
+    /// `/find` and `/renew` look up.
+    #[test]
+    fn the_routes_that_take_a_uhrp_url_use_its_canonical_form() {
+        let src = include_str!("advertise.rs");
+        let handle = &src[src.find("pub async fn handle(").unwrap()..];
+        let handle = &handle[..handle.find("\n}\n").unwrap()];
+        assert!(handle.contains("let Some(uhrp_url) = canonical_uhrp_url(&uhrp_url) else {"));
+        let renew = include_str!("renew.rs");
+        let parse = &renew[renew.find("fn parse_renew_body(").unwrap()..];
+        assert!(parse[..parse.find("\n}\n").unwrap()]
+            .contains("advertise::canonical_uhrp_url(&uhrp_url)"));
+        let find = include_str!("find.rs");
+        let handle = &find[find.find("pub async fn handle(").unwrap()..];
+        assert!(
+            handle[..handle.find("\n}\n").unwrap()].contains("let uhrp_url = tag_url(&uhrp_url);")
+        );
+    }
+
+    /// The advert's bundle is built and its row opened before the advert is
+    /// handed to the wallet; after the wallet takes it, no step answers an
+    /// error: its admission is owed by the row.
+    #[test]
+    fn the_bundle_and_the_row_come_before_the_send() {
+        let src = include_str!("advertise.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let create = &code[code
+            .find("pub(crate) async fn create_advertisement(")
+            .unwrap()..];
+        let create = &create[..create.find("\n}\n").unwrap()];
+        let send = create
+            .find(".process_action_answered(&process_req)")
+            .unwrap();
+        let bundle = create.find(".to_binary_atomic(&signed.txid)").unwrap();
+        let open = create
+            .find("crate::pass::open_advert(env, &signed.txid, &atomic_beef, payment_txid)")
+            .unwrap();
+        assert!(bundle < open && open < send, "{create}");
+        let taken = &create[send..];
+        let taken = &taken[taken.find("let admission = admit_uhrp_advert(").unwrap()..];
+        assert!(!taken.contains("?;") && !taken.contains(")?\n"), "{taken}");
+        assert!(!taken.contains("Err("), "{taken}");
+        // Between the send and the admission, an error is answered only when
+        // the wallet did not take the advert (its row stopped first) or gave
+        // no word of it (its row left pending, for the pass).
+        let refused = &create[send..create.find("let admission = admit_uhrp_advert(").unwrap()];
+        assert_eq!(refused.matches("return Err(").count(), 2, "{refused}");
+        let not_made = &refused[refused.find("Outcome::NotMade =>").unwrap()..];
+        let not_made = &not_made[..not_made.find("Outcome::NoWord =>").unwrap()];
+        assert!(
+            not_made
+                .find("crate::pass::stop_advert(env, &signed.txid")
+                .unwrap()
+                < not_made.find("return Err(").unwrap()
+        );
+        let no_word = &refused[refused.find("Outcome::NoWord =>").unwrap()..];
+        assert!(!no_word.contains("stop_advert"), "{no_word}");
+        assert_eq!(create.matches("stop_advert(").count(), 1, "{create}");
+    }
+
+    /// Every answer of `processAction` is read as `/renew` reads one
+    /// ([`renewal::outcome_of`]): taken, the admission follows; not made, the
+    /// row is stopped (and the action released when nothing was processed);
+    /// no word, the row stays pending and the pass asks the wallet.
+    #[test]
+    fn every_process_action_answer_is_read_as_renew_reads_one() {
+        let src = include_str!("advertise.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let create = &code[code
+            .find("pub(crate) async fn create_advertisement(")
+            .unwrap()..];
+        let create = &create[..create.find("\n}\n").unwrap()];
+        let answer = create
+            .find("let answer = wallet.process_action_answered(&process_req).await;")
+            .unwrap();
+        let read = create
+            .find("renewal::outcome_of(&wallet, &answer, &signed.txid).await;")
+            .unwrap();
+        let decide = create.find("match outcome {").unwrap();
+        let admit = create.find("let admission = admit_uhrp_advert(").unwrap();
+        assert!(answer < read && read < decide && decide < admit);
+        assert!(create[read..decide]
+            .contains("if release_it {\n        release(&wallet, &template.reference).await;"));
+        let arms = &create[decide..admit];
+        let taken = arms.find("Outcome::Taken => {}").unwrap();
+        let not_made = arms.find("Outcome::NotMade =>").unwrap();
+        let no_word = arms.find("Outcome::NoWord =>").unwrap();
+        assert!(taken < not_made && not_made < no_word, "{arms}");
+        assert!(arms[not_made..no_word].contains("crate::pass::stop_advert("));
+        assert!(arms[not_made..no_word].contains("return Err("));
+        assert!(arms[no_word..].contains("status: 502,"), "{arms}");
+    }
+
+    /// Once the wallet has taken the advert the route releases nothing; its
+    /// admission is the duty a renewed advert's is (the three words, the
+    /// lookup after an empty admission, the queue and the pass).
+    #[test]
+    fn a_sent_adverts_admission_is_recorded_and_carried_on() {
+        let src = include_str!("advertise.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let create = &code[code
+            .find("pub(crate) async fn create_advertisement(")
+            .unwrap()..];
+        let create = &create[..create.find("\n}\n").unwrap()];
+        let sent = &create[create.find("Outcome::Taken => {}").unwrap()..];
+        let sent = &sent[sent.find("let admission = admit_uhrp_advert(").unwrap()..];
+        assert!(
+            !sent.contains("abort_action") && !sent.contains("release("),
+            "{sent}"
+        );
+        let admit = &sent[sent.find("admit_uhrp_advert(").unwrap()..];
+        let admit = &admit[..admit.find(".await").unwrap()];
+        assert!(admit.contains("&signed.txid"), "{admit}");
+        assert!(admit.contains("ROUTE_ADMISSION_DEADLINE_MS"), "{admit}");
+        assert!(
+            admit.contains("false") && !admit.contains("true"),
+            "{admit}"
+        );
+        assert!(sent
+            .contains("crate::pass::record_advert(env, &signed.txid, &atomic_beef, &admission)"));
+        // The answer carries the admission's word.
+        let handle = &code[code.find("pub async fn handle(").unwrap()..];
+        assert!(handle.contains("overlay_admission: renewal::admission_word(&admission)"));
     }
 }

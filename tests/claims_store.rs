@@ -18,7 +18,10 @@
 //!   release of a prefix never claimed; a release racing the record's write;
 //! - a carried release frees only the claim its own carry made, over every
 //!   schedule of the released transaction and others at once;
-//! - a won claim writes its record whatever its read of the record says.
+//! - a won claim writes its record whatever its read of the record says;
+//! - a payment presented as the paid routes present it, its request ended at
+//!   every step and the same payment presented again; two presentations at
+//!   once over every schedule; a claim whose record is not this store's.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -34,8 +37,9 @@ use bsv_middleware_core::store::conformance::{
 };
 use bsv_middleware_core::{PaymentPrefixStore, PrefixClaim, StoreError};
 use bsv_storage_cloudflare::claims::{
-    releases, ClaimLedger, Claimed, PaidPrefixStore, PrefixRecords, Recording, Stored, Unanswered,
-    GRANTS_SCHEMA, GRANT_ANSWERED_SQL, GRANT_PAID_SQL, HOLDS_SQL,
+    releases, ClaimLedger, Claimed, Door, PaidPrefixStore, PrefixRecords, Recording, Stored,
+    Unanswered, Won, GRANTS_SCHEMA, GRANT_ANSWERED_SQL, GRANT_PAID_SQL, HOLDS_SQL,
+    UNCONFIRMED_OF_SQL, UNCONFIRMED_SQL,
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -306,6 +310,7 @@ impl MemoryRecords {
             Stored {
                 value: value.to_string(),
                 marked,
+                recorded: marked,
             },
         );
     }
@@ -543,6 +548,7 @@ fn a_won_claim_leaves_the_record_a_key_value_build_refuses() {
     let marked = Stored {
         value: a.clone(),
         marked: true,
+        recorded: true,
     };
     assert_eq!(s.records().stored("p"), Some(marked));
     assert_eq!(
@@ -695,14 +701,15 @@ fn the_grant_keeps_the_minutes_as_the_route_computed_them() {
     let db = Connection::open_in_memory().unwrap();
     db.execute(GRANTS_SCHEMA, []).unwrap();
     let paid = |prefix: &str| {
-        db.execute(
+        db.query_row(
             GRANT_PAID_SQL,
-            rusqlite::params![prefix, "t", "/upload", "k", 1234i64],
+            rusqlite::params![prefix, "t", "/upload", "k", 1234i64, "o"],
+            |r| r.get::<_, String>(0),
         )
         .unwrap()
     };
     for (prefix, minutes) in [("whole", 90.0f64), ("fraction", 90.5)] {
-        assert_eq!(paid(prefix), 1);
+        assert_eq!(paid(prefix), prefix);
         db.execute(
             GRANT_ANSWERED_SQL,
             rusqlite::params![
@@ -726,6 +733,390 @@ fn the_grant_keeps_the_minutes_as_the_route_computed_them() {
             .unwrap();
         assert_eq!((kept, satoshis), (minutes, 1234));
     }
+}
+
+// ── a payment with no word ───────────────────────────────────────────────
+
+/// The door's release leaves the claim held; the payment presented again,
+/// recorded, reaches the wallet again; one with a grant is the 409.
+#[test]
+fn a_payment_with_no_word_keeps_its_claim_and_is_asked_again() {
+    let s = store();
+    let (a, b) = (tx("word"), tx("word-b"));
+    let recorded = RefCell::new(Vec::new());
+    let record = async |won: &Won| {
+        // Before the door calls the wallet.
+        assert_eq!(s.won().as_ref(), Some(won));
+        recorded.borrow_mut().push(won.txid.clone());
+        Ok(true)
+    };
+    let door = Door::new(&s, None, record);
+    assert!(!door.asked());
+    assert_eq!(
+        run(door.claim_prefix("p", &a, "test")).unwrap(),
+        PrefixClaim::Won
+    );
+    assert!(door.asked());
+    assert_eq!(*recorded.borrow(), std::slice::from_ref(&a));
+    run(door.release_prefix("p", &a)).unwrap();
+    assert_eq!(s.ledger().row("p"), Some((Some(a.clone()), false)));
+    assert_eq!(s.records().get("p"), Some(a.clone()));
+    // A grant row stands: the 409.
+    let granted = Door::new(&s, None, async |_: &Won| Ok(false));
+    assert_eq!(
+        run(granted.claim_prefix("p", &a, "test")).unwrap(),
+        PrefixClaim::SameTransaction
+    );
+    assert!(!granted.asked());
+    // Recorded: asked again, by every request that presents it; the record's
+    // move to `paid` is one request's.
+    for _ in 0..2 {
+        let again = Door::new(&s, Some(a.clone()), record);
+        assert_eq!(
+            run(again.claim_prefix("p", &a, "test")).unwrap(),
+            PrefixClaim::Won
+        );
+        assert!(again.asked());
+        assert_eq!(s.won().unwrap().txid, a);
+    }
+    // Another transaction never has the prefix.
+    let other = Door::new(&s, Some(a.clone()), record);
+    assert_eq!(
+        run(other.claim_prefix("p", &b, "test")).unwrap(),
+        PrefixClaim::OtherTransaction
+    );
+    assert!(!other.asked());
+    // One record, written by the claim that was won first.
+    assert_eq!(*recorded.borrow(), [a]);
+}
+
+/// A claim whose payment, or whose key-value record, is not written is a
+/// fault with the wallet not asked, and released: the same payment wins again.
+#[test]
+fn a_payment_that_is_not_recorded_is_not_asked_of_the_wallet() {
+    for key_value in [true, false] {
+        let s = store();
+        let a = tx("unrecorded");
+        s.records().write_fault.set(key_value);
+        let door = Door::new(&s, None, async |_: &Won| {
+            assert!(!key_value, "no claim to record");
+            Err(StoreError::new("not written"))
+        });
+        assert!(run(door.claim_prefix("p", &a, "test")).is_err());
+        assert!(!door.asked() && s.won().is_none());
+        assert_eq!(s.ledger().row("p"), Some((Some(a.clone()), true)));
+        s.records().write_fault.set(false);
+        let again = Door::new(&s, None, async |_: &Won| Ok(true));
+        assert_eq!(
+            run(again.claim_prefix("p", &a, "test")).unwrap(),
+            PrefixClaim::Won
+        );
+        assert!(again.asked());
+    }
+}
+
+/// The record of a payment with no word: named, moved to `paid` by one
+/// write, and never written over a grant.
+#[test]
+fn an_unconfirmed_payment_is_paid_once() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute(GRANTS_SCHEMA, []).unwrap();
+    db.execute(&statements().schema, []).unwrap();
+    db.execute_batch(
+        "INSERT INTO payment_claims (nonce, txid) VALUES ('p', 't'), ('other', 'o'), ('none', NULL)",
+    )
+    .unwrap();
+    let unconfirmed = |prefix: &str| {
+        db.query_row(
+            UNCONFIRMED_SQL,
+            rusqlite::params![prefix, "t", "/renew", "k", 900i64, "u", 10i64, 30.0],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .unwrap()
+        .is_some()
+    };
+    let paid = |prefix: &str, txid: &str, object: Option<&str>| {
+        db.query_row(
+            GRANT_PAID_SQL,
+            rusqlite::params![prefix, txid, "/renew", "k", 1000i64, object],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .unwrap()
+    };
+    let recorded = |prefix: &str| {
+        db.query_row(UNCONFIRMED_OF_SQL, [prefix], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(3)?))
+        })
+        .optional()
+        .unwrap()
+    };
+    assert!(unconfirmed("p"));
+    assert!(!unconfirmed("p"), "written once");
+    for prefix in ["other", "none", "unclaimed"] {
+        assert!(!unconfirmed(prefix), "{prefix}: not claimed by t");
+    }
+    assert_eq!(recorded("p"), Some(("t".to_string(), 900)));
+    assert_eq!(paid("p", "other", None), None);
+    assert_eq!(paid("p", "t", None).as_deref(), Some("p"));
+    assert_eq!(paid("p", "t", None), None, "another request's");
+    assert_eq!(recorded("p"), None);
+    assert!(!unconfirmed("p"), "a grant stands");
+    // An upload's own write, sent twice, is its own.
+    assert_eq!(paid("q", "t", Some("o")).as_deref(), Some("q"));
+    assert_eq!(paid("q", "t", Some("o")).as_deref(), Some("q"));
+    assert_eq!(paid("q", "t", Some("o2")), None);
+}
+
+// ── a claim with no record ───────────────────────────────────────────────
+
+impl ClaimLedger for &SqliteLedger {
+    async fn claim(&self, prefix: &str, txid: &str, agent: &str) -> Result<Claimed, Unanswered> {
+        (**self).claim(prefix, txid, agent).await
+    }
+    async fn release(&self, prefix: &str, txid: &str) -> Result<(), StoreError> {
+        (**self).release(prefix, txid).await
+    }
+    async fn holds(&self, prefix: &str) -> Result<bool, StoreError> {
+        (**self).holds(prefix).await
+    }
+    async fn carry_bound(
+        &self,
+        prefix: &str,
+        txid: &str,
+        agent: &str,
+    ) -> Result<PrefixClaim, StoreError> {
+        (**self).carry_bound(prefix, txid, agent).await
+    }
+    async fn carry_unbound(&self, prefix: &str, agent: &str) -> Result<(), StoreError> {
+        (**self).carry_unbound(prefix, agent).await
+    }
+}
+
+impl PrefixRecords for &MemoryRecords {
+    async fn read(&self, prefix: &str) -> Result<Option<Stored>, StoreError> {
+        (**self).read(prefix).await
+    }
+    async fn record(&self, prefix: &str, txid: &str, agent: &str) -> Result<(), StoreError> {
+        (**self).record(prefix, txid, agent).await
+    }
+    async fn release(&self, prefix: &str, txid: &str) -> Result<(), StoreError> {
+        (**self).release(prefix, txid).await
+    }
+}
+
+/// What a presentation of a payment is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Told {
+    Served,
+    /// The 409, or the 503 that names the payment while it is not settled.
+    Refused,
+    /// The 503 to send the same payment again.
+    Again,
+}
+
+/// The ledger, the namespace and the wallet the presentations share.
+struct Host {
+    ledger: SqliteLedger,
+    records: MemoryRecords,
+    asked: Cell<usize>,
+}
+
+impl Host {
+    fn new() -> Self {
+        let ledger = SqliteLedger::new();
+        ledger.db.borrow().execute(GRANTS_SCHEMA, []).unwrap();
+        Self {
+            ledger,
+            records: MemoryRecords::default(),
+            asked: Cell::new(0),
+        }
+    }
+
+    fn row<P: rusqlite::Params>(&self, sql: &str, params: P) -> Option<String> {
+        let db = self.ledger.db.borrow();
+        db.query_row(sql, params, |r| r.get(0)).optional().unwrap()
+    }
+
+    /// The grant rows of the prefix: how many, and the state.
+    fn grants(&self) -> Option<String> {
+        self.row(
+            "SELECT COUNT(*) || ' ' || MAX(state) FROM payment_grants WHERE prefix = 'p' HAVING COUNT(*) > 0",
+            [],
+        )
+    }
+
+    /// The payment `txid` presented under the prefix `p` by the request `own`,
+    /// as a paid route presents it: a store of its own, the record looked for,
+    /// the door's claim, the wallet, the grant's write.
+    async fn present(&self, txid: &str, own: &str) -> Told {
+        io().await;
+        let recorded = self.row(UNCONFIRMED_OF_SQL, ["p"]);
+        let store = PaidPrefixStore::new(&self.ledger, &self.records);
+        let door = Door::new(&store, recorded, async |won: &Won| {
+            io().await;
+            let row = rusqlite::params![
+                won.prefix,
+                won.txid,
+                "/upload",
+                "k",
+                9i64,
+                rusqlite::types::Null,
+                1i64,
+                1.0
+            ];
+            let written = self.row(UNCONFIRMED_SQL, row).is_some();
+            io().await;
+            Ok(written)
+        });
+        match door.claim_prefix("p", txid, "test").await {
+            Ok(PrefixClaim::Won) => {}
+            Ok(_) => {
+                assert!(!door.asked() && store.won().is_none());
+                return Told::Refused;
+            }
+            Err(_) => {
+                assert!(!door.asked() && store.won().is_none());
+                assert_eq!(store.replayed(), None, "a fault is not the 409");
+                return Told::Again;
+            }
+        }
+        // The record stands before the wallet is asked, the key-value record
+        // before it.
+        assert!(self.grants().is_some());
+        assert!(self.records.get("p").is_some());
+        self.asked.set(self.asked.get() + 1);
+        io().await;
+        let paid = rusqlite::params!["p", txid, "/upload", "k", 9i64, own];
+        match self.row(GRANT_PAID_SQL, paid) {
+            Some(_) => Told::Served,
+            None => Told::Refused,
+        }
+    }
+}
+
+/// `f` polled `steps` times and dropped, as a request that ends: its answer
+/// when it had one by then.
+fn ended_after<F: Future>(f: F, steps: usize) -> Option<F::Output> {
+    let mut f = Box::pin(f);
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    (0..steps).find_map(|_| match f.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => Some(out),
+        Poll::Pending => None,
+    })
+}
+
+/// A request ended at any step before its grant: the same payment presented
+/// again is served once, with one grant; presented once more, the 409, the
+/// wallet not asked.
+#[test]
+fn a_payment_whose_request_ended_at_any_step_is_finished_by_the_same_payment() {
+    let a = tx("ended");
+    let mut no_record = 0;
+    for steps in 0.. {
+        let h = Host::new();
+        let first = ended_after(h.present(&a, "first"), steps);
+        if first.is_some() {
+            assert!(steps > 6 && no_record >= 2, "{steps} {no_record}");
+            break;
+        }
+        let claimed = h.ledger.row("p").is_some();
+        if claimed && h.grants().is_none() {
+            no_record += 1;
+            assert_eq!(h.asked.get(), 0, "ended after {steps}");
+        }
+        let asked = h.asked.get();
+        assert_eq!(run(h.present(&a, "again")), Told::Served, "after {steps}");
+        assert_eq!(h.asked.get(), asked + 1);
+        assert_eq!(run(h.present(&a, "last")), Told::Refused);
+        assert_eq!(h.asked.get(), asked + 1, "served: the wallet is not asked");
+        assert_eq!(h.grants().as_deref(), Some("1 paid"));
+        assert_eq!(h.ledger.row("p"), Some((Some(a.clone()), false)));
+        assert_eq!(run(h.present(&tx("ended-b"), "b")), Told::Refused);
+    }
+}
+
+/// Two and three first presentations of one payment at once, over every
+/// schedule, and one held at each step while another runs to its end: one
+/// served, one grant.
+#[test]
+fn one_payment_presented_at_once_is_served_once() {
+    let a = tx("at-once");
+    for n in [2usize, 3] {
+        for schedule in every_schedule(n) {
+            let h = Host::new();
+            let owns: Vec<String> = (0..n).map(|i| format!("own-{i}")).collect();
+            let all: Vec<LocalFuture<'_, Told>> = owns
+                .iter()
+                .map(|own| Box::pin(h.present(&a, own)) as LocalFuture<'_, Told>)
+                .collect();
+            let told = run(drive(all, schedule));
+            let served = told.iter().filter(|t| **t == Told::Served).count();
+            assert_eq!(served, 1, "{schedule}: {told:?}");
+            assert_eq!(h.grants().as_deref(), Some("1 paid"), "{schedule}");
+        }
+    }
+    // One held at each step, the other run to its end.
+    for steps in 0..16 {
+        let h = Host::new();
+        let mut held = Box::pin(h.present(&a, "held"));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let ended = (0..steps).find_map(|_| match held.as_mut().poll(&mut cx) {
+            Poll::Ready(told) => Some(told),
+            Poll::Pending => None,
+        });
+        let other = run(h.present(&a, "other"));
+        let told = [ended.unwrap_or_else(|| run(held)), other];
+        assert_eq!(
+            told.iter().filter(|t| **t == Told::Served).count(),
+            1,
+            "held after {steps}: {told:?}"
+        );
+        assert_eq!(h.grants().as_deref(), Some("1 paid"));
+    }
+}
+
+/// A claim held from a key-value record that does not say its payment is
+/// recorded before the wallet is asked, with no grant: the 409, no record
+/// written, the wallet not asked.
+#[test]
+fn a_claim_whose_record_does_not_say_its_payment_is_recorded_stays_refused() {
+    let a = tx("other-record");
+    for (value, marked) in [(a.as_str(), false), (a.as_str(), true), ("1", false)] {
+        let h = Host::new();
+        h.ledger.claim_now("p", &a, "test").unwrap();
+        h.records.map.borrow_mut().insert(
+            "p".into(),
+            Stored {
+                value: value.into(),
+                marked,
+                recorded: false,
+            },
+        );
+        for own in ["one", "two"] {
+            assert_eq!(run(h.present(&a, own)), Told::Refused, "{value} {marked}");
+        }
+        assert_eq!((h.asked.get(), h.grants()), (0, None), "{value} {marked}");
+    }
+}
+
+/// A claim with no record whose key-value record cannot be written: the 503
+/// to send the same payment again, the claim held, the wallet not asked; then
+/// served once.
+#[test]
+fn a_claim_with_no_record_is_a_fault_while_its_record_cannot_be_written() {
+    let h = Host::new();
+    let a = tx("no-write");
+    h.ledger.claim_now("p", &a, "test").unwrap();
+    h.records.write_fault.set(true);
+    assert_eq!(run(h.present(&a, "one")), Told::Again);
+    assert_eq!((h.asked.get(), h.grants()), (0, None));
+    assert_eq!(h.ledger.row("p"), Some((Some(a.clone()), false)));
+    h.records.write_fault.set(false);
+    assert_eq!(run(h.present(&a, "two")), Told::Served);
+    assert_eq!(run(h.present(&a, "three")), Told::Refused);
+    assert_eq!(h.asked.get(), 1);
 }
 
 // ── the release path ────────────────────────────────────────────────────

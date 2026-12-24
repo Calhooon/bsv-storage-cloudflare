@@ -1,6 +1,6 @@
 # bsv-storage-cloudflare
 
-UHRP file-storage service **0.3.5** on Cloudflare Workers, written in Rust
+UHRP file-storage service **0.3.6** on Cloudflare Workers, written in Rust
 and compiled to WASM. It implements the six client routes of
 [`@bsv/uhrp-storage-server`](https://github.com/bsv-blockchain/storage-server)
 with Cloudflare R2 for file bytes and a post-upload Queue consumer for
@@ -29,6 +29,12 @@ nanostore surface; they answer only on deployments that bind the
 `COMPOSER_DRAFTS` KV namespace (`wrangler.composer.toml`), and the 404 of any
 unknown path otherwise. See the [drafts module](./src/routes/drafts.rs).
 
+`/upload`'s price is for the size and the term, and the term's clock runs
+from the payment. The upload URL lives seven days and stores one file, once
+(a second PUT is R2's 412): an upload not put inside them ends, its payment
+stays on the operator's list by name, and the service makes no refund by
+itself (the operator may).
+
 After `/upload`, the client PUTs bytes directly to R2 using the returned URL
 and required headers, including the signed content length. Downloads are
 public GETs at the configured public file URL. R2 object-create events feed
@@ -36,27 +42,66 @@ public GETs at the configured public file URL. R2 object-create events feed
 advertisement creation flow to sign a UHRP PushDrop advertisement and submit
 it to `tm_uhrp` on the bound overlay. Wallet storage supplies transaction
 construction and storage. See the [upload handler](./src/routes/upload.rs),
-[queue consumer](./src/queue/mod.rs) and [overlay submitter](./src/overlay/mod.rs).
-The queue currently buffers file bytes for hashing; multi-GB hashing can
-exceed Worker memory, as recorded in the queue source.
-A paid `/renew` HEADs the stored object before its 402 and reads or writes
-none of its bytes. It is served once a broadcaster takes the renewing
-transaction; the overlay's admission of the renewed advert follows it (one
-re-submit on the same queue, then an hourly pass of at most 20 rows). See
-the [renew route](./src/routes/renew.rs) and
+[queue consumer](./src/queue/mod.rs) and [overlay
+submitter](./src/overlay/mod.rs). The consumer hashes an object as a stream,
+one chunk at a time. A paid upload has a row in `renewals` naming its
+payment from the moment the payment is taken: `awaiting_file` until its file
+is seen, `advertising` while the queue makes its advert, `owed` when that
+did not end in one, and `advertised` once a broadcaster took it. The row
+names the stored file it was seen with; another file under the same object
+is not advertised under that payment. The hourly pass puts an owed upload on
+the queue again, and looks for a put file whose event has not come: each run
+asks the bucket for at most 100 files not yet seen, from 15 minutes after
+their payment on. There, the upload is owed; still not there eight days
+after the payment, the row ends `no_file`. The Worker serves no file bytes
+and deletes no stored object; after its term an advert is not found by
+`/find`. `/renew` extends it, before its term ends or after, while the file
+is stored. `/upload`'s checks are free: a size that is not a whole number or
+is over 5,363,466,240 bytes (R2's limit for one PUT), or a retention under
+the minimum or over 69,000,000 minutes, is answered 400 on a free pass. Both
+paid routes check what they need from the deployment before the price, and
+answer a free 503 when a setting, a secret or a binding is absent or not of a
+form the code can use. `SERVER_PRIVATE_KEY` and `AUTH_SESSIONS` are read before
+the check, by the request's authentication: without either the answer is an
+unsigned 500. The check does not find a value that is well formed and
+wrong: a host proves its settings, before it opens and after any change of
+them, by one paid upload, one fetch of the file by its public address and one
+paid renewal, and its price by a quote
+([DEPLOYMENT.md](./DEPLOYMENT.md), Step 8). Once a payment is taken, every
+answer of `/upload` and `/renew` that is not a success carries
+`paymentTxid`; so does the 503 `ERR_PAYMENT_UNCONFIRMED` of a payment the
+wallet did not credit, whatever it answered, with the wallet's own sentence in
+`walletDescription`. The same payment is presented again as it is and served at
+most once: until it is settled its payer meets no other answer. A paid `/renew`
+HEADs the stored object before its 402, compares it with the upload's row, and
+reads or writes none of its bytes. A renewal's minutes
+count from the later of the advert's expiry and now, so all of them lie
+ahead, and the 402 names the new expiry. It is served once a broadcaster
+takes the renewing transaction; the request gives the overlay a few seconds
+for the renewed advert's admission and answers it in three words,
+`overlayAdmission`: `admitted`, `pending` or `refused`. Every submit to the
+overlay carries `x-submit-mode: broadcast-gated`. An empty admission is
+settled by one lookup of the advert's outpoint at the same overlay; a
+pending one is carried on by one re-submit on the same queue, then an hourly
+pass of at most 20 such rows; the fan-out to mainnet peers of an advert
+admitted inside the request is the queue's. An advert `/advertise` sends is
+made, and its admission recorded and carried on, the same way. `/find`,
+`/renew` and `/advertise` accept a UHRP URL with or without its `uhrp://`
+scheme and use its canonical form. See the [renew
+route](./src/routes/renew.rs) and
 [DEPLOYMENT.md](./DEPLOYMENT.md#the-renewals-and-the-hourly-pass-035).
 
 ## Health and release status
 
 Public GET `/health` and `/` retain the success status and message and add a
 `build` object since 0.2.1: `lib_rev`, `dirty`, `built_at` (UTC), and `crates`
-with five locked crate versions. This describes the build, rather than
+with four locked crate versions. This describes the build, rather than
 establishing wallet, overlay or storage readiness. See the
 [health implementation](./src/health.rs) and [0.2.1 release notes](./CHANGELOG.md#021).
 
 Public tags exist up to
-[`v0.3.4`](https://github.com/Calhooon/bsv-storage-cloudflare/releases/tag/v0.3.4);
-0.3.5 is this manifest's version. A live upload, public GET, hash check, advertisement and renewal round
+[`v0.3.5`](https://github.com/Calhooon/bsv-storage-cloudflare/releases/tag/v0.3.5);
+0.3.6 is this manifest's version. A live upload, public GET, hash check, advertisement and renewal round
 trip on the current line is pending. The historical checks below do not
 establish current deployment readiness.
 
@@ -82,10 +127,9 @@ the 15 USD/BSV fallback, and computes one-year examples at that request's
 rate. `margin: "0%"` means no extra multiplier beyond `PRICE_PER_GB_MO`.
 Use `/quote` for a current amount; discovery may be cached for five minutes.
 
-Limits identify their enforcement route: `/upload` caps file size at
-11,000,000,000 bytes; `/quote` caps retention at 69,000,000 minutes.
-The quote does not enforce that upload size cap, and upload does not enforce
-the quote's retention maximum or integer-retention rule.
+Limits identify their enforcement routes: `/quote` and `/upload` cap file
+size at 5,363,466,240 bytes; `/quote`, `/upload` and `/renew` cap retention at
+69,000,000 minutes. Upload does not enforce the quote's integer-retention rule.
 
 `publicUrlFormat.pattern` is `PUBLIC_URL_BASE` with trailing slashes removed,
 plus `/cdn/{base58id}`. The x402 upload helper replaces `{base58id}` with
@@ -162,7 +206,7 @@ The [manifest](./Cargo.toml) pins registry dependencies:
 
 | Crate | Exact version |
 |---|---|
-| `bsv-rs` | `0.8.15` (caret) |
+| `bsv-rs` | `0.8.17` (caret) |
 | `bsv-middleware-cloudflare` | `=0.7.8` |
 | `bsv-worker-build-info` | `=0.1.0` |
 
@@ -176,8 +220,10 @@ npm run dev                  # local Worker on :8787
 
 The [local quality gate](./scripts/check.sh) and
 [hosted gate](./.github/workflows/ci.yml) define formatting, clippy, tests,
-WASM checks and the release Worker build. The hosted test job covers the
-Worker and parity harness with the committed registry lock.
+WASM checks and the release Worker build, with the committed registry lock.
+The `workerd` job runs the Worker in Miniflare ([tests/workerd](./tests/workerd/README.md)).
+`tests/parity` compares live servers and is run by hand; the hosted gate
+formats it and builds its `race` client.
 When the release keeper owns the Worker build, `scripts/check.sh --cargo-only`
 runs the five cargo workflow legs. The default gate still includes the
 Worker build.

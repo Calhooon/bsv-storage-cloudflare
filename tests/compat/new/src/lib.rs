@@ -18,6 +18,8 @@ pub mod overlay;
 pub mod pass;
 #[path = "../../../../src/queue/mod.rs"]
 pub mod queue;
+#[path = "../../../../src/ready.rs"]
+pub mod ready;
 #[path = "../../../../src/renewal.rs"]
 pub mod renewal;
 #[path = "../../../../src/routes/mod.rs"]

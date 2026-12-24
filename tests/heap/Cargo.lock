@@ -157,9 +157,9 @@ dependencies = [
 
 [[package]]
 name = "bsv-rs"
-version = "0.8.15"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80750109b872c4c3b99004513d03003ace44d117de1d279cf0559ff2d30af848"
+checksum = "3469f344bbb1d202a5ff0c2f0a4b8377ed597c6a7926c853b7d5022e442f2071"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "bsv-storage-cloudflare"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "base64",
  "bsv-middleware-cloudflare",
@@ -203,6 +203,7 @@ dependencies = [
  "bsv-worker-build-info",
  "chrono",
  "console_error_panic_hook",
+ "futures-util",
  "getrandom",
  "hex",
  "hmac 0.12.1",

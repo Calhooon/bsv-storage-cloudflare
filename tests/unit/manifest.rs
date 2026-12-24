@@ -100,8 +100,12 @@ fn manifest_names_the_enforced_limits_and_shared_fallback() {
         pricing.maximum_retention_minutes,
         quote::MAX_RETENTION_MINUTES as u64
     );
-    assert!(pricing.maximum_file_size_human.contains("/upload"));
-    assert!(pricing.maximum_retention_human.contains("/quote"));
+    assert!(pricing
+        .maximum_file_size_human
+        .ends_with("enforced by /quote and /upload"));
+    assert!(pricing
+        .maximum_retention_human
+        .ends_with("enforced by /quote, /upload and /renew"));
     assert!(pricing.note.contains("WhatsOnChain"));
     assert!(pricing.note.contains(&format!(
         "fallback {} USD/BSV",

@@ -1,6 +1,8 @@
-//! R2 event → queue consumer → auto-advertise; and the paid `/renew`'s
-//! re-submit of a renewed advert ([`QueueMessage::RenewalAdvert`], handled
-//! by [`crate::pass::deliver`]).
+//! R2 event → queue consumer → auto-advertise; the re-submit of an advert
+//! whose admission is pending ([`QueueMessage::RenewalAdvert`], handled by
+//! [`crate::pass::deliver`]); and the fan-out of an advert the overlay
+//! admitted inside a request ([`QueueMessage::AdvertFanOut`], handled by
+//! [`crate::pass::fan_out`]).
 //!
 //! # What this replaces
 //!
@@ -39,9 +41,11 @@
 //! infrastructure already enforces.
 
 use serde::{Deserialize, Serialize};
-use worker::{console_log, Env, MessageBatch, MessageExt};
+use worker::{console_error, console_log, Env, MessageBatch, MessageExt};
 
-use crate::routes::advertise::create_advertisement;
+use crate::pass::{self, Upload, UploadRow};
+use crate::renewal::{self, Identity, Outcome};
+use crate::routes::advertise::{create_advertisement, Advert};
 use crate::routes::upload::CUSTOM_TIME_BUFFER_SECONDS;
 use crate::storage::head::{head_object, UHRP_BINDING};
 use crate::uhrp::hash::url_from_hash;
@@ -70,6 +74,14 @@ const UHRP_KEY_PREFIX: &str = "cdn/";
 const UHRP_BASKET: &str = "uhrp advertisements";
 const OBJECT_ID_TAG_PREFIX: &str = "object_identifier_";
 const EXPIRY_TAG_PREFIX: &str = "expiry_time_";
+const UHRP_URL_TAG_PREFIX: &str = "uhrp_url_";
+
+/// The wait before an event whose upload's row could not be written, or is
+/// another delivery's, is delivered again, in seconds.
+const ROW_DELAY_SECONDS: u32 = 600;
+
+/// Why an object whose listed advert has no word yet waits.
+const NO_WORD_YET: &str = "no word yet that its advertisement was sent";
 
 /// Minimum length of an object identifier past the `cdn/` prefix. Base58 of
 /// 16 random bytes produces 22 characters; anything shorter is either a
@@ -149,26 +161,43 @@ pub enum ProcessOutcome {
     Skipped,
     /// Transient failure; retry the message.
     Retry,
+    /// The upload's row could not be written: the event goes on the queue
+    /// again as a new message, so it is kept until the row is.
+    Unrecorded,
+    /// Another delivery has the upload's row; this one wrote nothing. The
+    /// message comes again after [`ROW_DELAY_SECONDS`].
+    Held,
 }
 
-/// A message on the post-upload queue: an R2 event, or the paid `/renew`'s
-/// re-submit of a renewed advert the overlay did not answer
-/// ([`crate::renewal`]).
+/// A message on the post-upload queue: an R2 event, the re-submit of an
+/// advert whose admission is pending, or the fan-out of an advert the
+/// overlay admitted ([`crate::renewal`]).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum QueueMessage {
-    /// `{"renewalAdvert": "<the payment's prefix>"}`.
+    /// `{"renewalAdvert": "<the row's prefix>"}`.
     RenewalAdvert(RenewalAdvert),
+    /// `{"advertFanOut": "<the row's prefix>"}`.
+    AdvertFanOut(AdvertFanOut),
     /// An R2 event notification.
     R2(R2EventMessage),
 }
 
-/// The re-submit of a renewed advert: the payment prefix its `renewals` row
-/// is recorded under (the row holds the advert's bytes).
+/// The re-submit of an advert: the prefix its `renewals` row is recorded
+/// under (the row holds the advert's bytes).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RenewalAdvert {
     pub renewal_advert: String,
+}
+
+/// The fan-out of an advert the overlay admitted inside a request: the
+/// prefix its `renewals` row is recorded under (the row holds the advert's
+/// bytes). Delivered once.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdvertFanOut {
+    pub advert_fan_out: String,
 }
 
 /// Queue-consumer entry point. Called once per batch by the
@@ -192,7 +221,7 @@ pub async fn handle_batch(batch: MessageBatch<QueueMessage>, env: &Env) {
 
         let event = match msg.body() {
             QueueMessage::RenewalAdvert(r) => {
-                if crate::pass::deliver(env, &r.renewal_advert).await {
+                if pass::deliver(env, &r.renewal_advert).await {
                     msg.retry_with_options(
                         &worker::QueueRetryOptionsBuilder::new()
                             .with_delay_seconds(crate::renewal::RESUBMIT_DELAY_SECONDS)
@@ -201,6 +230,11 @@ pub async fn handle_batch(batch: MessageBatch<QueueMessage>, env: &Env) {
                 } else {
                     msg.ack();
                 }
+                continue;
+            }
+            QueueMessage::AdvertFanOut(f) => {
+                pass::fan_out(env, &f.advert_fan_out).await;
+                msg.ack();
                 continue;
             }
             QueueMessage::R2(event) => event,
@@ -234,12 +268,32 @@ pub async fn handle_batch(batch: MessageBatch<QueueMessage>, env: &Env) {
                 );
                 msg.retry();
             }
+            ProcessOutcome::Held => {
+                console_log!("queue: another delivery has key={}", event.object.key);
+                msg.retry_with_options(
+                    &worker::QueueRetryOptionsBuilder::new()
+                        .with_delay_seconds(ROW_DELAY_SECONDS)
+                        .build(),
+                );
+            }
+            ProcessOutcome::Unrecorded => match send_again(event, env).await {
+                Ok(()) => msg.ack(),
+                Err(e) => {
+                    console_error!("queue: not sent again key={}: {e}", event.object.key);
+                    msg.retry();
+                }
+            },
         }
     }
 }
 
-/// Process a single R2 event. Pure business logic, extracted for tests —
-/// the `MessageBatch` iterator itself requires a live Worker runtime.
+/// Process a single R2 event, extracted from the `MessageBatch` iterator,
+/// which requires a live Worker runtime.
+///
+/// A paid upload's row is taken, by the object's identifier, before anything
+/// is asked of the object store or the wallet ([`crate::pass::take_upload`]),
+/// by one delivery at a time, so one advert is made for it, and a delivery
+/// that ends at any point leaves the upload, by its payment, for the pass.
 pub async fn process_message(event: &R2EventMessage, env: &Env) -> ProcessOutcome {
     // ── Filter 1: only object-create actions ──────────────────────────────
     if !event.action.creates_object() {
@@ -251,132 +305,265 @@ pub async fn process_message(event: &R2EventMessage, env: &Env) -> ProcessOutcom
         return ProcessOutcome::Skipped;
     };
 
+    let row = match pass::take_upload(env, object_identifier, false).await {
+        Ok(Upload::Row(row)) => Some(row),
+        Ok(Upload::None) => None,
+        Ok(Upload::Held) => return ProcessOutcome::Held,
+        Err(e) => return unrecorded(object_identifier, &e),
+    };
+    match advertise_object(&event.object.key, object_identifier, row, env).await {
+        Advertising::Made(txid, identity) => {
+            pass::upload_advertised(env, object_identifier, &txid, &identity).await;
+            ProcessOutcome::Advertised
+        }
+        Advertising::Stands(txid, identity) => {
+            pass::upload_advertised(env, object_identifier, &txid, &identity).await;
+            ProcessOutcome::Skipped
+        }
+        Advertising::Unchanged => ProcessOutcome::Skipped,
+        Advertising::OtherFile => {
+            console_log!("queue: {} key={}", renewal::OTHER_FILE, event.object.key);
+            pass::other_file(env, object_identifier).await;
+            ProcessOutcome::Skipped
+        }
+        Advertising::Never(why) => {
+            console_log!("queue: {why} key={}", event.object.key);
+            pass::stop_upload(env, object_identifier, why).await;
+            ProcessOutcome::Skipped
+        }
+        Advertising::NotYet(why) => {
+            console_log!("queue: {why} key={}", event.object.key);
+            pass::upload_waits(env, object_identifier, why).await;
+            ProcessOutcome::Retry
+        }
+        Advertising::Held => ProcessOutcome::Held,
+        Advertising::Unrecorded(e) => unrecorded(object_identifier, &e),
+    }
+}
+
+fn unrecorded(object_identifier: &str, e: &str) -> ProcessOutcome {
+    console_error!("queue: the row of upload {object_identifier} was not written: {e}");
+    ProcessOutcome::Unrecorded
+}
+
+/// What one delivery of an object's event came to.
+enum Advertising {
+    /// Advertised by this delivery: the advert's txid, and the object it
+    /// advertises.
+    Made(String, Identity),
+    /// The object's advert stands: its txid, and the object it advertises.
+    Stands(String, Identity),
+    /// The row reads advertised, and the object is the one it names.
+    Unchanged,
+    /// The row reads advertised, and the object is another one.
+    OtherFile,
+    /// No later delivery can advertise it, and why.
+    Never(&'static str),
+    /// Not advertised, and why; a later delivery may.
+    NotYet(&'static str),
+    /// Another delivery has the object's row.
+    Held,
+    /// The upload's row could not be written; nothing was made.
+    Unrecorded(String),
+}
+
+/// Advertise the stored object at `key`: its metadata, its identity on the
+/// row, the dup-advert guard, its hash, its advert. `row` is the upload's,
+/// `None` when the object has none.
+async fn advertise_object(
+    key: &str,
+    object_identifier: &str,
+    row: Option<UploadRow>,
+    env: &Env,
+) -> Advertising {
     // ── HEAD the object for metadata + size ───────────────────────────────
     // Errors classified as retryable: R2 sometimes returns 500s or has the
     // object not-yet-readable within milliseconds of the PUT completing.
-    let head = match head_object(env, UHRP_BINDING, &event.object.key).await {
+    let head = match head_object(env, UHRP_BINDING, key).await {
         Ok(Some(h)) => h,
-        Ok(None) => {
-            // Object genuinely missing — the event may have arrived after
-            // a delete, or we raced a PUT+DELETE. Don't retry forever.
-            console_log!("queue: object missing on HEAD key={}", event.object.key);
-            return ProcessOutcome::Skipped;
-        }
-        Err(code) => {
-            console_log!("queue: HEAD failed code={code} key={}", event.object.key);
-            return ProcessOutcome::Retry;
-        }
+        // Object genuinely missing — the event may have arrived after a
+        // delete, or we raced a PUT+DELETE. Don't retry forever.
+        Ok(None) => return Advertising::Never("the object is not stored"),
+        Err(code) => return Advertising::NotYet(code),
     };
+    let mut identity = head.identity();
+
+    if let Some(row) = row.as_ref().filter(|row| row.advertised) {
+        return advertised_object(env, key, object_identifier, row, identity).await;
+    }
 
     // ── Extract uploader identity + expiry from custom metadata ──────────
     let uploader_identity_key = match head.custom_metadata.get(METADATA_KEY_UPLOADER) {
         Some(k) if !k.is_empty() => k.clone(),
-        _ => {
-            // No identity → this object wasn't uploaded via our /upload
-            // flow. Skip (TS notifier matches: it defaults to '' and
-            // creates an advert with no uploader; we prefer to NOT
-            // advertise rather than emit a broken-tag advert).
-            console_log!("queue: missing uploader metadata key={}", event.object.key);
-            return ProcessOutcome::Skipped;
-        }
+        // No identity → this object wasn't uploaded via our /upload flow.
+        // Skip (TS notifier matches: it defaults to '' and creates an advert
+        // with no uploader; we prefer to NOT advertise rather than emit a
+        // broken-tag advert).
+        _ => return Advertising::Never("the object names no uploader"),
     };
 
-    let custom_time = match head.custom_metadata.get(METADATA_KEY_CUSTOM_TIME) {
-        Some(t) if !t.is_empty() => t.as_str(),
+    let custom_time = head
+        .custom_metadata
+        .get(METADATA_KEY_CUSTOM_TIME)
+        .and_then(|t| parse_custom_time_to_unix_seconds(t));
+    let Some(expiry_time) = custom_time else {
+        return Advertising::Never("the object names no expiry");
+    };
+
+    // An object with an uploader and an expiry came through a presigned PUT.
+    // When it has no row, one is opened with no payment.
+    let row = match row {
+        Some(row) => row,
+        None => match pass::take_upload(env, object_identifier, true).await {
+            Ok(Upload::Row(row)) => row,
+            Ok(Upload::Held) => return Advertising::Held,
+            // No `CLAIMS` binding: no row is kept.
+            Ok(Upload::None) => return Advertising::NotYet("no CLAIMS binding"),
+            Err(e) => return Advertising::Unrecorded(e),
+        },
+    };
+
+    // ── The object's identity, on the row ─────────────────────────────────
+    // The first delivery that sees the object records which upload it is; a
+    // later one advertises that file and no other.
+    match row.identity {
+        Some(seen) if seen.same_upload(&identity) => identity = seen,
+        Some(seen) if seen.etag != identity.etag => {
+            return Advertising::Never(renewal::OTHER_FILE);
+        }
         _ => {
-            console_log!(
-                "queue: missing custom-time metadata key={}",
-                event.object.key
-            );
-            return ProcessOutcome::Skipped;
+            if let Err(e) = pass::upload_seen(env, object_identifier, &identity).await {
+                return Advertising::Unrecorded(e);
+            }
         }
-    };
-    let expiry_time = match parse_custom_time_to_unix_seconds(custom_time) {
-        Some(s) => s,
-        None => {
-            console_log!(
-                "queue: unparsable custom-time '{custom_time}' key={}",
-                event.object.key
-            );
-            return ProcessOutcome::Skipped;
-        }
-    };
+    }
 
     // ── Dup-advert guard ──────────────────────────────────────────────────
     // `/renew` writes nothing to the stored object, so a renewal fires no
-    // object-create event. The events that reach this guard for an object
-    // that already has an advert are CF Queues' at-least-once redelivery
-    // and a client's re-PUT through a still-valid presigned URL; both carry
-    // the object's ORIGINAL custom-time (the upload's expiry plus the
+    // object-create event. CF Queues deliver at least once, and an event
+    // carries the object's ORIGINAL custom-time (the upload's expiry plus the
     // 300 s buffer). The advert minted from that event has exactly that
-    // expiry, and a renewal only moves the advert's expiry later
-    // (`prevExpiry + minutes * 60`), so the file's current advert, the
-    // original or the renewed one, reaches `custom-time − 300` while it is
-    // unexpired and unspent. Ground truth lives in the wallet: skip when
-    // such an advert exists. Runs BEFORE the full-body SHA-256.
-    match advert_already_covers(env, object_identifier, expiry_time).await {
-        Ok(true) => {
-            console_log!(
-                "queue: advert already covers custom-time={expiry_time} key={} — skipping (an advert of the object stands, or a redelivery)",
-                event.object.key
-            );
-            return ProcessOutcome::Skipped;
+    // expiry, and a renewal only moves the advert's expiry later, so the
+    // file's current advert, the original or the renewed one, reaches
+    // `custom-time − 300` while it is unexpired and unspent. Ground truth
+    // lives in the wallet: such an advert, taken by a broadcaster, stands.
+    match standing_advert(env, object_identifier, expiry_time).await {
+        Ok(Some((txid, advert_url))) => {
+            // It is this object's when it names its bytes.
+            let url = match identity.uhrp_url.clone() {
+                Some(url) => url,
+                None => match hash_r2_object(env, UHRP_BINDING, key, &identity).await {
+                    Ok(hash) => uhrp_url_of(&hash),
+                    Err(code) => return Advertising::NotYet(code),
+                },
+            };
+            if advert_url.is_some_and(|advert_url| advert_url != url) {
+                return Advertising::Never(renewal::OTHER_FILE);
+            }
+            identity.uhrp_url = Some(url);
+            return Advertising::Stands(txid, identity);
         }
-        Ok(false) => {}
-        Err(code) => {
-            // Fail closed: a transient wallet failure here must not mint a
-            // possibly-duplicate advert. Retry re-runs the guard; if the
-            // wallet is genuinely down, `create_advertisement` would have
-            // failed into the same retry path anyway.
-            console_log!(
-                "queue: dup-advert guard failed code={code} key={}",
-                event.object.key
-            );
-            return ProcessOutcome::Retry;
-        }
+        Ok(None) => {}
+        // Fail closed: a failed read, or an advert with no word yet, must not
+        // mint a possibly-duplicate advert. A later delivery asks again.
+        Err(code) => return Advertising::NotYet(code),
+    }
+
+    // An advert past its term advertises nothing.
+    if expiry_time <= (js_sys::Date::now() / 1000.0) as u64 {
+        return Advertising::Never("the upload's term has ended");
     }
 
     // ── Stream bytes and SHA-256 them (UHRP hash derivation) ─────────────
-    let hash = match hash_r2_object(env, UHRP_BINDING, &event.object.key).await {
+    let hash = match hash_r2_object(env, UHRP_BINDING, key, &identity).await {
         Ok(h) => h,
-        Err(code) => {
-            console_log!("queue: hash failed code={code} key={}", event.object.key);
-            return ProcessOutcome::Retry;
-        }
+        Err(code) => return Advertising::NotYet(code),
     };
-
-    let uhrp_url = format!("uhrp://{}", url_from_hash(&hash));
+    let uhrp_url = uhrp_url_of(&hash);
+    identity.uhrp_url = Some(uhrp_url.clone());
 
     // ── Delegate to the shared advertisement builder ─────────────────────
-    match create_advertisement(
-        env,
-        &uhrp_url,
+    let advert = Advert {
+        uhrp_url: &uhrp_url,
         object_identifier,
-        &uploader_identity_key,
-        head.size,
+        uploader_identity_key: &uploader_identity_key,
+        content_length: head.size,
         expiry_time,
         hash,
-    )
-    .await
-    {
-        Ok(()) => ProcessOutcome::Advertised,
-        Err(err) => {
-            // Network flukes (wallet-infra / overlay unreachable) are
-            // retryable; everything else is likely a permanent shape bug
-            // (bad env var, bad secret). We lean toward retry — CF Queue
-            // caps retries at `max_retries` in wrangler.toml, and an
-            // over-aggressive retry of a permanently-bad message just
-            // eventually lands in the DLQ (if configured) rather than
-            // stalling the queue.
-            console_log!(
-                "queue: create_advertisement failed code={} desc={} key={}",
-                err.code,
-                err.description,
-                event.object.key
-            );
-            ProcessOutcome::Retry
-        }
+        payment_txid: &row.payment_txid,
+    };
+    match create_advertisement(env, &advert).await {
+        Ok((txid, _)) => Advertising::Made(txid, identity),
+        // Network flukes (wallet-infra unreachable) are retryable;
+        // everything else is likely a permanent shape bug (bad env var, bad
+        // secret). We lean toward retry: the queue caps its retries at
+        // `max_retries` in wrangler.toml, and the pass its runs.
+        Err(err) => Advertising::NotYet(err.description),
     }
+}
+
+/// An event of an upload whose advert stands: nothing is made. The object is
+/// the one advertised, or the same bytes put again (the row then names that
+/// upload), or another file.
+async fn advertised_object(
+    env: &Env,
+    key: &str,
+    object_identifier: &str,
+    row: &UploadRow,
+    mut identity: Identity,
+) -> Advertising {
+    if row
+        .identity
+        .as_ref()
+        .is_some_and(|seen| seen.same_upload(&identity))
+    {
+        return Advertising::Unchanged;
+    }
+    let url = match hash_r2_object(env, UHRP_BINDING, key, &identity).await {
+        Ok(hash) => uhrp_url_of(&hash),
+        Err(code) => return Advertising::NotYet(code),
+    };
+    let advertised = row
+        .identity
+        .as_ref()
+        .and_then(|seen| seen.uhrp_url.as_ref());
+    if advertised != Some(&url) {
+        return Advertising::OtherFile;
+    }
+    identity.uhrp_url = Some(url);
+    match pass::upload_seen(env, object_identifier, &identity).await {
+        Ok(()) => Advertising::Unchanged,
+        Err(e) => Advertising::Unrecorded(e),
+    }
+}
+
+fn uhrp_url_of(hash: &[u8; 32]) -> String {
+    format!("uhrp://{}", url_from_hash(hash))
+}
+
+/// The object-create event of an upload's object, as the pass puts it on the
+/// queue. The consumer reads the bucket it is bound to, whatever the event's
+/// says.
+#[must_use]
+pub fn upload_event(object_identifier: &str) -> R2EventMessage {
+    R2EventMessage {
+        action: R2EventAction::PutObject,
+        bucket: String::new(),
+        object: R2EventObject {
+            key: format!("{UHRP_KEY_PREFIX}{object_identifier}"),
+            size: None,
+            e_tag: None,
+        },
+    }
+}
+
+/// Put `event` on the queue again, as a new message, after
+/// [`ROW_DELAY_SECONDS`].
+async fn send_again(event: &R2EventMessage, env: &Env) -> worker::Result<()> {
+    let message = worker::MessageBuilder::new(QueueMessage::R2(event.clone()))
+        .delay_seconds(ROW_DELAY_SECONDS)
+        .build();
+    env.queue(pass::QUEUE_BINDING)?.send(message).await
 }
 
 /// Extract the object identifier portion of a `cdn/<id>` key, or `None` if
@@ -423,19 +610,21 @@ fn parse_custom_time_to_unix_seconds(raw: &str) -> Option<u64> {
     Some(secs as u64)
 }
 
-/// Ask wallet-infra whether an advert for `object_identifier` already
-/// covers the object's `custom-time` horizon (the dup-advert guard's I/O
-/// half; the predicate itself is [`covering_advert_exists`]).
+/// The advert of `object_identifier` that stands and covers the object's
+/// `custom-time` horizon: its txid and the UHRP URL its tag names. `None`
+/// when a new one may be made; an error when the wallet was not read, or one
+/// it lists has no word yet.
 ///
 /// Queries the `uhrp advertisements` basket by `object_identifier_<hex>`
 /// tag — the same tag both `/advertise`-created and `/renew`-created
-/// adverts carry — with `include_tags` so the predicate can read each
-/// output's `expiry_time_*`.
-async fn advert_already_covers(
+/// adverts carry — with `include_tags` so [`covering_adverts`] can read each
+/// output's `expiry_time_*`. The wallet lists an advert before a broadcaster
+/// took it, so its record of each is read ([`renewal::listed_advert`]).
+async fn standing_advert(
     env: &Env,
     object_identifier: &str,
     custom_time_secs: u64,
-) -> Result<bool, &'static str> {
+) -> Result<Option<(String, Option<String>)>, &'static str> {
     let wallet = Wallet::from_env(env)?;
     let list_req = ListOutputsRequest {
         basket: UHRP_BASKET.to_string(),
@@ -454,15 +643,38 @@ async fn advert_already_covers(
     };
     let list_result = wallet.list_outputs(&list_req).await?;
     let now_secs = (js_sys::Date::now() / 1000.0) as u64;
-    Ok(covering_advert_exists(
-        &list_result.outputs,
-        custom_time_secs,
-        now_secs,
-    ))
+    let mut waiting = false;
+    for advert in covering_adverts(&list_result.outputs, custom_time_secs, now_secs) {
+        let txid = &advert.outpoint.txid;
+        let record = match wallet.find_proven_tx_reqs(txid).await {
+            Ok(rows) => Ok(renewal::read_record(&rows, txid)),
+            Err(failure) => {
+                console_error!("queue: findProvenTxReqs of {txid}: {failure:?}");
+                Err(())
+            }
+        };
+        match renewal::listed_advert(&record) {
+            Outcome::Taken => return Ok(Some((txid.clone(), url_tag(advert)))),
+            Outcome::NoWord => waiting = true,
+            Outcome::NotMade => {}
+        }
+    }
+    if waiting {
+        return Err(NO_WORD_YET);
+    }
+    Ok(None)
 }
 
-/// Pure dup-advert predicate: does any unexpired, unspent advert already
-/// cover `custom_time_secs`?
+/// The UHRP URL an advert's tag names.
+fn url_tag(advert: &OutputItem) -> Option<String> {
+    let tags = advert.tags.as_ref()?;
+    let hex = tags
+        .iter()
+        .find_map(|t| t.strip_prefix(UHRP_URL_TAG_PREFIX))?;
+    String::from_utf8(hex::decode(hex).ok()?).ok()
+}
+
+/// The unexpired, unspent adverts that cover `custom_time_secs`.
 ///
 /// The advert this consumer would mint from the event carries
 /// `expiryTime == custom_time_secs` verbatim (see `process_message`); the
@@ -472,9 +684,13 @@ async fn advert_already_covers(
 /// spendable advert whose expiry reaches `custom_time_secs − 300` — and
 /// hasn't already lapsed — covers this object, so a fresh advert would be a
 /// duplicate.
-fn covering_advert_exists(outputs: &[OutputItem], custom_time_secs: u64, now_secs: u64) -> bool {
+fn covering_adverts(
+    outputs: &[OutputItem],
+    custom_time_secs: u64,
+    now_secs: u64,
+) -> impl Iterator<Item = &OutputItem> {
     let threshold = custom_time_secs.saturating_sub(CUSTOM_TIME_BUFFER_SECONDS);
-    outputs.iter().any(|out| {
+    outputs.iter().filter(move |out| {
         out.spendable
             && out.tags.as_ref().is_some_and(|tags| {
                 tags.iter().any(|t| {
@@ -486,19 +702,16 @@ fn covering_advert_exists(outputs: &[OutputItem], custom_time_secs: u64, now_sec
     })
 }
 
-/// SHA-256 of an R2 object's bytes. The object must already exist (caller
-/// HEADed it first).
-///
-/// We load the full body into memory because R2 Workers' streaming
-/// primitives don't expose an incremental `update()`-style digest; in
-/// practice UHRP uploads top out at 11 GB (`MAX_UPLOAD_BYTES` in
-/// `routes::upload`) and Workers has a 128 MB memory ceiling, so
-/// SHA-256ing a multi-GB upload via the queue consumer will OOM. This is
-/// a known limitation — the queue consumer is sized for the <128MB
-/// common case; for large uploads the client should call `/advertise`
-/// explicitly with a pre-computed hash (which is the TS convention for
-/// CLI uploads already). See DEPLOYMENT.md for operator guidance.
-async fn hash_r2_object(env: &Env, binding: &str, key: &str) -> Result<[u8; 32], &'static str> {
+/// SHA-256 of an R2 object's bytes, read as a stream: one chunk is held at a
+/// time, whatever the object's size. The object must be `seen`, the upload the
+/// caller's HEAD named.
+async fn hash_r2_object(
+    env: &Env,
+    binding: &str,
+    key: &str,
+    seen: &Identity,
+) -> Result<[u8; 32], &'static str> {
+    use futures_util::StreamExt;
     use sha2::Digest;
 
     let bucket = env.bucket(binding).map_err(|_| "ERR_R2_BINDING")?;
@@ -508,19 +721,29 @@ async fn hash_r2_object(env: &Env, binding: &str, key: &str) -> Result<[u8; 32],
         .await
         .map_err(|_| "ERR_R2_GET")?;
     let obj = maybe_obj.ok_or("ERR_R2_NOT_FOUND")?;
+    if obj.version() != seen.version {
+        return Err("ERR_R2_CHANGED");
+    }
     let body = obj.body().ok_or("ERR_R2_EMPTY_BODY")?;
-    let bytes = body.bytes().await.map_err(|_| "ERR_R2_READ")?;
+    let size = obj.size();
+    let mut chunks = body.stream().map_err(|_| "ERR_R2_READ")?;
     let mut hasher = sha2::Sha256::new();
-    hasher.update(&bytes);
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    Ok(out)
+    let mut read = 0u64;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|_| "ERR_R2_READ")?;
+        read += chunk.len() as u64;
+        hasher.update(&chunk);
+    }
+    // A stream that ends early is not the object.
+    if read != size {
+        return Err("ERR_R2_READ");
+    }
+    Ok(hasher.finalize().into())
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
 
     // ── R2EventMessage parsing (pure JSON, no runtime) ────────────────────
@@ -550,6 +773,127 @@ mod tests {
             serde_json::from_str::<QueueMessage>(both).unwrap(),
             QueueMessage::R2(_)
         ));
+    }
+
+    /// A paid upload's row is taken before the object store or the wallet is
+    /// asked anything, every end of a delivery writes it, and an event whose
+    /// row could not be written is kept on the queue.
+    #[test]
+    fn every_delivery_of_an_upload_is_on_its_row() {
+        let src = include_str!("mod.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let of = |name: &str| {
+            let f = &code[code.find(name).unwrap()..];
+            &f[..f.find("\n}\n").unwrap()]
+        };
+        let process = of("pub async fn process_message(");
+        let opened = process
+            .find("pass::take_upload(env, object_identifier, false)")
+            .unwrap();
+        assert!(opened < process.find("advertise_object(").unwrap());
+        for (end, write) in [
+            (
+                "Advertising::Made(txid, identity) =>",
+                "pass::upload_advertised(",
+            ),
+            (
+                "Advertising::Stands(txid, identity) =>",
+                "pass::upload_advertised(",
+            ),
+            ("Advertising::OtherFile =>", "pass::other_file("),
+            ("Advertising::Never(why) =>", "pass::stop_upload("),
+            ("Advertising::NotYet(why) =>", "pass::upload_waits("),
+        ] {
+            let arm = &process[process.find(end).unwrap()..];
+            let arm = &arm[..arm.find("ProcessOutcome::").unwrap()];
+            assert!(arm.contains(write), "{end}");
+        }
+        let batch = of("pub async fn handle_batch(");
+        assert!(batch.contains(
+            "ProcessOutcome::Unrecorded => match send_again(event, env).await {\n                Ok(()) => msg.ack(),"
+        ));
+        // The object is hashed as it is read.
+        let hash = of("async fn hash_r2_object(");
+        assert!(hash.contains("body.stream()"));
+        // The object is on its row before anything is made from it.
+        let advertise = of("async fn advertise_object(");
+        let seen = advertise.find("pass::upload_seen(").unwrap();
+        assert!(seen < advertise.find("standing_advert(").unwrap());
+        assert!(seen < advertise.find("create_advertisement(").unwrap());
+        // The event the pass puts on the queue reads as an R2 event of the key.
+        let event = serde_json::to_string(&QueueMessage::R2(upload_event("abc"))).unwrap();
+        match serde_json::from_str::<QueueMessage>(&event).unwrap() {
+            QueueMessage::R2(event) => {
+                assert!(event.action.creates_object());
+                assert_eq!(extract_object_identifier(&event.object.key), Some("abc"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Each deployed config gives the consumer one message an invocation and
+    /// the platform's longest CPU time, in which the largest object `/upload`
+    /// admits is hashed at 18 MB a second.
+    #[test]
+    fn the_largest_upload_is_hashed_inside_the_consumers_cpu_limit() {
+        for config in [
+            include_str!("../../wrangler.toml"),
+            include_str!("../../wrangler.composer.toml"),
+        ] {
+            let setting = |table: &str, name: &str| -> f64 {
+                let at = config.find(&format!("\n{table}\n")).unwrap() + 1;
+                let body = &config[at + table.len()..];
+                let body = &body[..body.find("\n[").unwrap_or(body.len())];
+                let line = body
+                    .lines()
+                    .find(|l| l.starts_with(&format!("{name} = ")))
+                    .unwrap();
+                line[name.len() + 3..].parse().unwrap()
+            };
+            assert_eq!(setting("[[queues.consumers]]", "max_batch_size"), 1.0);
+            let seconds = setting("[limits]", "cpu_ms") / 1000.0;
+            assert_eq!(seconds, 300.0);
+            assert!(crate::routes::upload::MAX_UPLOAD_BYTES / seconds < 18_000_000.0);
+        }
+    }
+
+    #[test]
+    fn the_queue_reads_an_adverts_fan_out_apart() {
+        let fan_out = serde_json::to_string(&QueueMessage::AdvertFanOut(AdvertFanOut {
+            advert_fan_out: "prefix-1".into(),
+        }))
+        .unwrap();
+        assert_eq!(fan_out, r#"{"advertFanOut":"prefix-1"}"#);
+        assert_eq!(
+            serde_json::from_str::<QueueMessage>(&fan_out).unwrap(),
+            QueueMessage::AdvertFanOut(AdvertFanOut {
+                advert_fan_out: "prefix-1".into()
+            })
+        );
+        // A re-submit and an R2 event each read as its own kind.
+        assert!(matches!(
+            serde_json::from_str::<QueueMessage>(r#"{"renewalAdvert":"p"}"#).unwrap(),
+            QueueMessage::RenewalAdvert(_)
+        ));
+        let both =
+            r#"{"advertFanOut":"p","action":"PutObject","bucket":"b","object":{"key":"cdn/a"}}"#;
+        assert!(matches!(
+            serde_json::from_str::<QueueMessage>(both).unwrap(),
+            QueueMessage::R2(_)
+        ));
+    }
+
+    fn covering_advert_exists(outputs: &[OutputItem], custom_time: u64, now: u64) -> bool {
+        covering_adverts(outputs, custom_time, now).next().is_some()
+    }
+
+    #[test]
+    fn an_adverts_url_is_read_from_its_tag() {
+        let mut advert = advert_output(Some(10), true);
+        assert_eq!(url_tag(&advert), None);
+        let tag = format!("{UHRP_URL_TAG_PREFIX}{}", hex::encode("uhrp://abc"));
+        advert.tags.as_mut().unwrap().push(tag);
+        assert_eq!(url_tag(&advert).as_deref(), Some("uhrp://abc"));
     }
 
     #[test]
