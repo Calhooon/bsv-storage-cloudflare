@@ -186,7 +186,9 @@ well formed and wrong is not found: DEPLOYMENT.md, Step 8) the answer is
 without a payment in the request; a payment sent with it is not read, and the
 client sends the same one again. The same code is answered when the record of
 the request's payment cannot be read, or cannot be written: the wallet is then
-not asked.
+not asked. `SERVER_PRIVATE_KEY` and `AUTH_SESSIONS` are read before the check,
+by the request's authentication: without either the answer is an unsigned 500,
+and no payment is read.
 
 **A payment the wallet does not credit**, on `/upload` and `/renew` alike. A
 payment is recorded before the wallet is asked about it, and only a credit

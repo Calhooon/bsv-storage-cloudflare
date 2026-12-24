@@ -61,10 +61,13 @@ is over 5,363,466,240 bytes (R2's limit for one PUT), or a retention under
 the minimum or over 69,000,000 minutes, is answered 400 on a free pass. Both
 paid routes check what they need from the deployment before the price, and
 answer a free 503 when a setting, a secret or a binding is absent or not of a
-form the code can use. The check does not find one that is well formed and
+form the code can use. `SERVER_PRIVATE_KEY` and `AUTH_SESSIONS` are read before
+the check, by the request's authentication: without either the answer is an
+unsigned 500. The check does not find a value that is well formed and
 wrong: a host proves its settings, before it opens and after any change of
 them, by one paid upload, one fetch of the file by its public address and one
-paid renewal ([DEPLOYMENT.md](./DEPLOYMENT.md), Step 8). Once a payment is taken, every
+paid renewal, and its price by a quote
+([DEPLOYMENT.md](./DEPLOYMENT.md), Step 8). Once a payment is taken, every
 answer of `/upload` and `/renew` that is not a success carries
 `paymentTxid`; so does the 503 `ERR_PAYMENT_UNCONFIRMED` of a payment the
 wallet did not credit, whatever it answered, with the wallet's own sentence in

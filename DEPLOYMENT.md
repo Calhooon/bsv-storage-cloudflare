@@ -85,9 +85,9 @@ of the table below that names it, set and of the form the row says, and every
 table and column of `migrations/`. The check finds a setting, a secret or a
 binding that is absent or not of a form the code can use. It does not find one
 that is well formed and wrong (another account's id, a bucket's name mistyped):
-what proves a deployment's settings is the paid round trip of Step 8, before
-it opens and after any change of them. The table is everything this Worker
-reads from its configuration, `src/ready.rs`'s own (a test holds the two
+what proves a deployment's settings is the paid round trip of Step 8, and for
+its price the quote there, before it opens and after any change of them. The
+table is everything this Worker reads from its configuration, `src/ready.rs`'s own (a test holds the two
 equal). A value is used exactly as it is set, nothing trimmed: one with a space
 around it, or one that still carries a placeholder of the tracked configuration
 (`<…>`), is not of its form.
@@ -550,13 +550,17 @@ A 500 on `/quote` means `PRICE_PER_GB_MO` is missing or is not a number. The rou
 Do this before the deployment opens to payers, and again after any change of a
 setting, a secret or a binding. The check before the price (Step 1) finds what
 is absent or not of a form the code can use; a value that is well formed and
-wrong passes it, and this step is what finds it. It costs two payments, each
-the price its 402 asks.
+wrong passes it. This step proves the addresses, the bucket, the wallet and the
+overlay. It does not prove the price or the least term: a file this small for a
+short term costs the least price there is, 1,000 satoshis, at every
+`PRICE_PER_GB_MO` the check admits, so the price is checked by a quote (5,
+below). The step costs two payments, each the price its 402 asks. Run it with
+any client that pays a 402 of this protocol (PROTOCOL.md).
 
-**Success**: the fetched bytes are the file's own, the upload's row reads `advertised`, and `/renew` answers 200 and its advert is `admitted`.
+**Success**: the fetched bytes are the file's own, the upload's row reads `advertised`, `/renew` answers 200 and its advert is `admitted`, and the quote is your own figure.
 
-1. **One paid `/upload`**, the smallest file for the shortest term: a file of one byte, `{"fileSize": 1, "retentionPeriod": <MIN_HOSTING_MINUTES, or 1>}`. PUT the file to the answer's `uploadURL` with every header of `requiredHeaders`; the PUT is answered 200. (The server key, the wallet, the S3 endpoint's host, the bucket's name and the R2 keys.)
-2. **One fetch of the file by its public address**, `<PUBLIC_URL_BASE>/cdn/<id>`, `<id>` being the last part of `uploadURL`'s path: the byte you put. (`PUBLIC_URL_BASE`, and that it serves the bucket the file was put in.)
+1. **One paid `/upload`**, a small file for the shortest term: 32 fresh random bytes (`head -c 32 /dev/urandom > proof.bin`), new at each run, since a fixed small file can be one another uploader has already stored, and `/renew` goes by the file's content. The body is `{"fileSize": 32, "retentionPeriod": <MIN_HOSTING_MINUTES, or 1 when it is 0 or not set>}`: a `retentionPeriod` of 0 is answered a free 400. The advert ends five minutes after the term, six minutes after the payment for a term of 1: a file whose event is read later than that is not advertised (its row is `stopped`), and `/list` leaves out an advert that has ended. Where that is too short to finish the step, ask for 60 minutes. PUT the file to the answer's `uploadURL` with every header of `requiredHeaders`; the PUT is answered 200. (The server key, the wallet, the S3 endpoint's host, the bucket's name and the R2 keys.)
+2. **One fetch of the file by its public address**, `<PUBLIC_URL_BASE>/cdn/<id>`, `<id>` being the last part of `uploadURL`'s path: the bytes you put. (`PUBLIC_URL_BASE`, and that it serves the bucket the file was put in.)
 3. **The upload's row** reads `advertised` within a few minutes (the bucket's binding, the event notification, the queue and the advert's wallet):
 
    ```bash
@@ -565,7 +569,31 @@ the price its 402 asks.
 
 4. **One paid `/renew`** of that file, `{"uhrpUrl": "<its UHRP URL, from /list>", "additionalMinutes": 1}`: a 200 with `overlayAdmission: "admitted"`. A `pending` one is settled by the queue or the hourly pass, on the row under the payment's prefix; the deployment is proved when that row's `advert` reads `admitted`. (The overlay.)
 
-Where one of the four does not come, the lists of Step 1 ("Reading the claims ledger", "The renewals and the hourly pass") name the payment and what its row waits for.
+5. **The price, by a quote.** `/quote` for 1,000,000,000 bytes and 43,200 minutes (one GB for 30 days) answers `PRICE_PER_GB_MO` in satoshis: `PRICE_PER_GB_MO` × 100,000,000 ÷ the day's BSV price in USD, rounded down (at 0.05 and 15 USD, 333333). Compare it with the figure you mean to charge. An answer of 1000 is the least price, not the setting's own. `MIN_HOSTING_MINUTES` is read, not proved: see that it is the least term you mean.
+
+   ```bash
+   curl -sS -X POST "$WORKER_URL/quote" \
+     -H 'content-type: application/json' \
+     -d '{"fileSize":1000000000,"retentionPeriod":43200}'
+   ```
+
+Where a part does not come, what shows the payment (the lists are Step 1's: the payments with no word under "Reading the claims ledger", the waiting rows and the files not put under "The renewals and the hourly pass"):
+
+| what fails | what to mend | what shows the payment |
+|---|---|---|
+| `/upload` or `/renew` answers `503 ERR_PAYMENT_UNCONFIRMED` | `WALLET_STORAGE_URL` or the wallet; the answer's `walletDescription` | the list of payments with no word |
+| the PUT is refused (1) | `R2_S3_ENDPOINT_HOST`, `R2_BUCKET` or the R2 keys | the upload's row, by the query of 3: `awaiting_file`. No list names it until it ends `no_file`, 690,400 seconds (eight days) after the payment: then the list of files not put |
+| the fetch does not give the bytes (2) | `PUBLIC_URL_BASE`, or the bucket it serves | the upload's row, by the query of 3, which goes on to `advertised` all the same. No list names it |
+| the row stays `awaiting_file` after the PUT (3) | the event notification (Step 5), or `UHRP_FILES` and `R2_BUCKET` naming two buckets | the upload's row, by the query of 3. No list names it while it is `awaiting_file`. An hourly run finds a file in the bucket whose event has not come, and the row goes on from there: one that moves only then says the notification is missing |
+| the row reads `owed`, or stays `advertising` (3) | what its `reason` says: the wallet, the bucket or the queue | the list of waiting rows |
+| `/renew` answers an error that names the payment, the renewal not made or not confirmed (4) | the wallet | the list of waiting rows (`not_made`, `no_word`) |
+| `/renew` answers 200 and its advert stays `pending` (4) | `OVERLAY_SUBMIT_URL` or the `OVERLAY` binding | the renewal's row, by the query below. No list names it until it is `refused` or `stopped`: then the list of waiting rows |
+
+A renewal's row, by its payment's txid:
+
+```bash
+wrangler d1 execute CLAIMS --remote --command "SELECT prefix, outcome, advert, reason FROM renewals WHERE payment_txid = '<txid>'"
+```
 
 ---
 

@@ -79,8 +79,8 @@ hourly pass").
 - **What proves a deployment's settings is a paid round trip.** The check
   above does not find a value that is well formed and wrong. A host proves its
   settings, before it opens and after any change of them, by one paid upload,
-  one fetch of the file by its public address and one paid renewal
-  (DEPLOYMENT.md, Step 8).
+  one fetch of the file by its public address and one paid renewal, and its
+  price by a quote (DEPLOYMENT.md, Step 8).
 - **A payment is recorded before the wallet is asked, and only a credit ends
   its record.** The record names the payment, the payer, the price and what it
   is for; when it cannot be written the claim is released and the wallet is not
