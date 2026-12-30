@@ -30,11 +30,11 @@ DOCS='^(README|CHANGELOG|PROTOCOL|BLOCKED|FUZZ-PLAN|OVERLAY-MAINNET-INTEGRATION|
 
 # The gate's own files: a pull request that changes one names it in every job, for a person to read.
 # The rule that makes the list: every file whose change can alter what the steps run or how they
-# judge, and that is not itself built and tested by them. So the manifests, the lock, build.rs, src/,
-# tests/, migrations/ and the wrangler files are not on it: they are always built whole. A folder is named
-# whole, also where a link or a submodule stands in its place; a file that its tool looks for in
-# every folder is named in every folder. (A quote opens and closes a name that git had to escape.)
-# A change of this list counts once it is merged.
+# judge, and that is not itself built and tested by them. So the manifests, the locks, build.rs, src/,
+# tests/, migrations/ and the wrangler files are not on it: they are always built whole. A folder is
+# named whole, also where a link or a submodule stands in its place; a file or a folder that its tool
+# looks for in every folder is named in every folder. (A quote opens and closes a name that git had to
+# escape.) A change of this list counts once it is merged.
 GATE='^"?((tools|\.github)(/|"?$)|\.gitmodules"?$|(.*/)?((\.config|\.cargo)(/|"?$)|(\.gitattributes|\.npmrc|\.?(rustfmt|clippy)\.toml)"?$))'
 
 # The steps. In one of several commands each command but the last ends in `|| return`, so that the

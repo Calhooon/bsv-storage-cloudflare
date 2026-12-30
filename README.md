@@ -235,7 +235,8 @@ and npm. It installs the other tools itself, under the target directory.
 [scripts/check.sh](./scripts/check.sh) calls the same script (`--cargo-only`
 leaves out the release build), and
 [scripts/install-hooks.sh](./scripts/install-hooks.sh) installs a pre-commit hook
-that runs the quick steps: `scrub`, `fmt` and `clippy`.
+that runs the quick steps: `scrub`, `fmt` and `clippy`. A hook installed before this
+runs every step until it is installed again.
 
 [.github/workflows/ci.yml](./.github/workflows/ci.yml) runs the same steps, one
 job each, on pull requests, on main and on a release tag. A pull request to main
