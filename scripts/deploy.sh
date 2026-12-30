@@ -25,7 +25,7 @@ cd "$REPO_ROOT"
 
 # Defensive: never deploy with unchecked code. Gate must be green first.
 echo "==> Pre-deploy quality gates"
-./scripts/check.sh
+./scripts/check.sh fmt clippy test wasm32
 
 echo "==> worker-build --release"
 cargo install -q worker-build@0.8.4 && worker-build --release

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Refuses the commit if the local quality gates fail.
+# Refuses the commit if one of the gate's quick steps fails; tools/gate.sh runs them all.
 # Install with: ./scripts/install-hooks.sh
 set -euo pipefail
 
-./scripts/check.sh
+./scripts/check.sh scrub fmt clippy
