@@ -704,3 +704,4 @@ Worker-side vars and secrets are listed in Step 3 and `wrangler.toml`'s `[vars]`
 | An upload's row is `advertising` past its `queued_until` | The delivery ended before its answer | Check that the deployed config carries `[limits] cpu_ms = 300000` and `max_batch_size = 1`. The hourly pass puts the row on the queue again by itself, up to 72 runs; the reset statement ("The renewals and the hourly pass") is for the row once its `advert` reads `stopped`. |
 | Every authenticated route answers an unsigned 500 | `SERVER_PRIVATE_KEY` is not set or is not a private key, or `AUTH_SESSIONS` is not bound (Step 1, "What the Worker answers without them") | `wrangler tail` names it; set the secret or the binding. |
 | `/advertise` returns 401 | Caller's BRC-31 identity not in `ADMIN_IDENTITY_KEYS` | `wrangler secret put ADMIN_IDENTITY_KEYS` with the correct comma-separated list. |
+A line of a trial.
