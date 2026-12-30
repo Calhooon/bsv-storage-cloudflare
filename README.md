@@ -273,3 +273,4 @@ tests and builds its `race` client.
 For resource setup, R2 event notification wiring, deployment and rollback,
 see [DEPLOYMENT.md](./DEPLOYMENT.md). Use your own service URL, for example
 `https://your-worker.your-account.workers.dev`.
+A line of a trial.
