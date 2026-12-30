@@ -772,3 +772,4 @@ if H=$(python3 -c "$KEYSCAN" "$MODE" "$KEY_DOOR" "$AWS_EXAMPLE" "$NOTPEM" "$RELE
 
 if [ "$FAIL" = 0 ]; then echo "scrub: clean"; exit 0; fi
 echo "scrub: FAILED"; exit 2
+# A trial line.
