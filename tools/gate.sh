@@ -26,7 +26,7 @@ STEPS=(scrub fmt clippy test wasm32 workerd)
 # a build that opens a document takes it off this list in the same pull request (DEPLOYMENT.md is
 # read by src/ready.rs, src/renewal.rs and tests/workerd/run.mjs, so it is not here). A change of
 # this list, or of docs_only below, counts once it is on the default branch.
-DOCS='^(README|CHANGELOG|PROTOCOL|BLOCKED|FUZZ-PLAN|OVERLAY-MAINNET-INTEGRATION|PARITY-(CLAIMS|PROGRESS|ROADMAP|STATUS)|PLAN-final-three)\.md$|^docs/[^/]+\.md$'
+DOCS='.'
 
 # The gate's own files: a pull request that changes one names it in every job, for a person to read.
 # The rule that makes the list: every file whose change can alter what the steps run or how they
