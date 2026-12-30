@@ -146,5 +146,5 @@ the 200, the 402 challenge, the 409, the 400 `ERR_PAYMENT_INVALID` and both
     OLD_BUILD=<v0.3.0>/build/worker RACE_BIN=<target>/debug/race node run.mjs worker
     RACE_BIN=<target>/debug/race node run.mjs uploads   # those three parts alone; `worker` includes them
 
-The `workerd` job of `.github/workflows/ci.yml` runs these steps on the
-hosted runner.
+`tools/gate.sh workerd` runs these steps; the `workerd` job of
+`.github/workflows/ci.yml` calls it on the hosted runner.

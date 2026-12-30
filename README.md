@@ -218,15 +218,56 @@ npm install
 npm run dev                  # local Worker on :8787
 ```
 
-The [local quality gate](./scripts/check.sh) and
-[hosted gate](./.github/workflows/ci.yml) define formatting, clippy, tests,
-WASM checks and the release Worker build, with the committed registry lock.
-The `workerd` job runs the Worker in Miniflare ([tests/workerd](./tests/workerd/README.md)).
-`tests/parity` compares live servers and is run by hand; the hosted gate
-formats it and builds its `race` client.
-When the release keeper owns the Worker build, `scripts/check.sh --cargo-only`
-runs the five cargo workflow legs. The default gate still includes the
-Worker build.
+## Build and gate
+
+[tools/gate.sh](./tools/gate.sh) is the gate: it holds every command a pull
+request must pass and the version of every tool those commands use.
+
+```sh
+tools/gate.sh           # every step
+tools/gate.sh --list    # the steps
+tools/gate.sh clippy    # one step
+```
+
+It needs git, python3 and rustup, with the Rust version named at the top of the
+script, its wasm32 target, rustfmt and Clippy; the `workerd` step also needs Node
+and npm. It installs the other tools itself, under the target directory.
+[scripts/check.sh](./scripts/check.sh) calls the same script (`--cargo-only`
+leaves out the release build), and
+[scripts/install-hooks.sh](./scripts/install-hooks.sh) installs a pre-commit hook
+that runs the quick steps: `scrub`, `fmt` and `clippy`.
+
+[.github/workflows/ci.yml](./.github/workflows/ci.yml) runs the same steps, one
+job each, on pull requests, on main and on a release tag. A pull request to main
+that changes only documents (the pages at the root of the repository except
+[DEPLOYMENT.md](./DEPLOYMENT.md), which tests read, and the pages of `docs/`)
+builds nothing, and every check still reports; every other pull request builds
+whole. Main's own copy of the script decides which files are documents, so a
+change of that list holds once it is merged. A test or build that opens a
+document takes that document off `DOCS` in `tools/gate.sh` in the same pull
+request. `scrub`, which looks for identifiers, keys and tokens, runs on all of
+them.
+
+A default filter leaves no test out, and a failing test is not retried: the gate
+gives nextest an empty configuration in place of `.config/nextest.toml`. A pull
+request that changes one of the gate's own files carries a warning in every check
+that names the files it changes, to be read line by line. Those files are all of
+`tools/` and `.github/`, `.gitmodules`, and in any folder `.config/`, `.cargo/`,
+`.gitattributes`, `.npmrc` and the settings of rustfmt and Clippy. The sources,
+the tests, the manifests and the locks are not among them: they are always built
+whole.
+
+The checks of a pull request ran on the base it had then: after its base is
+changed, push to it again before it is merged.
+
+[tools/gate-trial.sh](./tools/gate-trial.sh) shows, without a build, what a hosted
+job decides for each kind of change and that a failed command fails its step. It
+needs git and python3, no package, and works only in a folder it makes.
+
+The `workerd` step runs the Worker in Miniflare
+([tests/workerd](./tests/workerd/README.md)) and is the long one, most of an hour.
+`tests/parity` compares live servers and is run by hand; the gate runs its unit
+tests and builds its `race` client.
 
 For resource setup, R2 event notification wiring, deployment and rollback,
 see [DEPLOYMENT.md](./DEPLOYMENT.md). Use your own service URL, for example
